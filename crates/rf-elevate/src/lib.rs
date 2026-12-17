@@ -27,6 +27,10 @@ pub mod win;
 #[path = "../../rf-win/src/mft.rs"]
 pub mod mft;
 
+/// The battery charge limit some Acer laptops have in their firmware (the "battery health" mode of Acer Care Center).
+#[cfg(windows)]
+pub mod acer_battery;
+
 /// The helper's own version: a different one in the app than in Program Files means the copy there is old, and Windows has to be
 /// asked once more to replace it. Raised only when the helper itself changes (not with every release of the app).
 /// 3: the `shortcut` request (#384).
@@ -37,7 +41,8 @@ pub mod mft;
 /// 8: `usbstop` and `usbresume` are confirmed by the helper itself, as `deleteshared` and shortcut changes are.
 /// 9: the `mft` answer says each file's size on disk (wire version 2, #1155).
 /// 10: a shared shortcut's new hotkey is confirmed, and an icon on another computer is refused.
-pub const HELPER_VERSION: u32 = 10;
+/// 11: the `chargelimit` requests (reading and turning the battery charge limit of an Acer laptop's firmware).
+pub const HELPER_VERSION: u32 = 11;
 
 /// Whether `path` names a place on another computer (`\\server\share`, with either slash, also behind `\\?\UNC\`). Any other `\\?\`
 /// or `\\.\` form counts as one too: no icon needs it. Variables are expanded by Windows later, so one at the start is taken for one
@@ -205,6 +210,55 @@ pub enum Request {
     UsbStop(char),
     /// Enable again the USB device node with this device instance id (`USB\...`), as returned by [`Request::UsbStop`].
     UsbResume(String),
+    /// Read the battery charge limit (Acer's "battery health" mode, which stops charging at 80 %): answers
+    /// [`charge_limit_answer`]. Reading it already takes administrator rights (Windows keeps the firmware's WMI class from a
+    /// normal process).
+    ChargeLimit,
+    /// Turn the battery charge limit on or off. Nothing else of the firmware can be reached through it: the helper sends the one
+    /// function (health mode) with on or off, never the calibration or a number of the caller's. Answers `ok on` / `ok off` (the
+    /// state read back after the write), `unsupported` or `err <code>`.
+    SetChargeLimit(bool),
+}
+
+/// What the battery's charge limit is, as the helper answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargeLimit {
+    /// The firmware has no such function (not an Acer, or one without it).
+    Unsupported,
+    Off,
+    /// On: the battery stops charging at 80 %.
+    On,
+}
+
+/// The firmware's answer to "get battery health control status": `function_list` says which functions it has (bit 0: health mode),
+/// `status` is the first byte of the status list (health mode on when not 0). Pure (the WMI part reads the two bytes).
+pub fn charge_limit_from(function_list: u8, status: u8) -> ChargeLimit {
+    if function_list & 1 == 0 {
+        ChargeLimit::Unsupported
+    } else if status != 0 {
+        ChargeLimit::On
+    } else {
+        ChargeLimit::Off
+    }
+}
+
+/// The answer to `chargelimit`.
+pub fn charge_limit_answer(c: ChargeLimit) -> &'static str {
+    match c {
+        ChargeLimit::Unsupported => "unsupported",
+        ChargeLimit::Off => "off",
+        ChargeLimit::On => "on",
+    }
+}
+
+/// Reads [`charge_limit_answer`]; anything else (an error, an old helper's `refused`) is `None`.
+pub fn parse_charge_limit_answer(s: &str) -> Option<ChargeLimit> {
+    match s {
+        "unsupported" => Some(ChargeLimit::Unsupported),
+        "off" => Some(ChargeLimit::Off),
+        "on" => Some(ChargeLimit::On),
+        _ => None,
+    }
 }
 
 /// The most items one `deleteshared` request may name.
@@ -288,6 +342,12 @@ impl Request {
         if line == "version" {
             return Some(Request::Version);
         }
+        match line {
+            "chargelimit" => return Some(Request::ChargeLimit),
+            "chargelimit on" => return Some(Request::SetChargeLimit(true)),
+            "chargelimit off" => return Some(Request::SetChargeLimit(false)),
+            _ => {}
+        }
         if let Some(rest) = line.strip_prefix("usbstop ") {
             let mut c = rest.chars();
             return match (c.next(), c.next()) {
@@ -347,6 +407,8 @@ impl Request {
             Request::Mft(l) => format!("mft {l}"),
             Request::UsbStop(l) => format!("usbstop {l}"),
             Request::UsbResume(id) => format!("usbresume {id}"),
+            Request::ChargeLimit => "chargelimit".to_string(),
+            Request::SetChargeLimit(on) => format!("chargelimit {}", if *on { "on" } else { "off" }),
             Request::DeleteShared(paths) => format!("deleteshared\t{}", paths.iter().map(|p| hex_encode(p)).collect::<Vec<_>>().join("\t")),
             Request::Shortcut(s) => format!(
                 "shortcut\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -560,7 +622,46 @@ mod tests {
     fn the_helper_version_was_raised_for_the_usb_requests() {
         // 7 brought the USB requests, 8 the helper's own question before them, 9 the size on disk in the file table answer: an
         // installed copy older than that is replaced
-        assert_eq!(HELPER_VERSION, 10);
+        // (a later version keeps them)
+        assert!(HELPER_VERSION >= 10);
+    }
+
+    #[test]
+    fn the_helper_version_was_raised_for_the_charge_limit_requests() {
+        // 11: an installed copy of 10 knows the shortcut checks but not `chargelimit`, and is replaced
+        assert_eq!(HELPER_VERSION, 11);
+    }
+
+    #[test]
+    fn charge_limit_requests_roundtrip_and_take_only_on_or_off() {
+        for r in [Request::ChargeLimit, Request::SetChargeLimit(true), Request::SetChargeLimit(false)] {
+            assert_eq!(Request::parse(&r.line()), Some(r.clone()));
+        }
+        assert_eq!(Request::parse("chargelimit\r\n"), Some(Request::ChargeLimit));
+        assert_eq!(Request::parse("chargelimit on\n"), Some(Request::SetChargeLimit(true)));
+        for bad in [
+            "chargelimit ", "chargelimit 1", "chargelimit 0", "chargelimit ON", "chargelimit on ", "chargelimit  on", "chargelimit 80",
+            "chargelimit calibrate", "chargelimit on off", "Chargelimit", " chargelimit", "chargelimit\ton", "chargelimit on\nversion",
+        ] {
+            assert_eq!(Request::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_charge_limit_is_read_from_the_firmware_bytes() {
+        // the Aspire A514-56P this was written on: both functions (3), health mode off, then on
+        assert_eq!(charge_limit_from(3, 0), ChargeLimit::Off);
+        assert_eq!(charge_limit_from(3, 1), ChargeLimit::On);
+        assert_eq!(charge_limit_from(1, 1), ChargeLimit::On);
+        // calibration only, or nothing: no limit to show, whatever the status byte says
+        assert_eq!(charge_limit_from(2, 1), ChargeLimit::Unsupported);
+        assert_eq!(charge_limit_from(0, 0), ChargeLimit::Unsupported);
+        for c in [ChargeLimit::Unsupported, ChargeLimit::Off, ChargeLimit::On] {
+            assert_eq!(parse_charge_limit_answer(charge_limit_answer(c)), Some(c));
+        }
+        for bad in ["", "refused", "err 5", "On", "on "] {
+            assert_eq!(parse_charge_limit_answer(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
