@@ -165,5 +165,21 @@ pub fn set(on: bool) -> Result<ChargeLimit> {
     if number(&out, "uReturn").is_some_and(|r| r != 0) {
         return Err(E_FAIL.into());
     }
-    status(&fw)
+    let now = status(&fw)?;
+    if now == if on { ChargeLimit::On } else { ChargeLimit::Off } {
+        keep_care_center_in_step(on);
+    }
+    Ok(now)
+}
+
+/// Writes the health mode just set into Acer Care Center's own settings, when it has them, so its service does not set its old
+/// value again after a Windows or BIOS update ([`crate::care_center_with_health_mode`] says why). Nothing else of the file changes;
+/// without Care Center there is no file and nothing is written. A failure leaves the firmware as it was set.
+fn keep_care_center_in_step(on: bool) {
+    let root = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
+    let path = std::path::Path::new(&root).join("Acer").join("CC").join("settings.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    if let Some(new) = crate::care_center_with_health_mode(&text, on) {
+        let _ = std::fs::write(&path, new);
+    }
 }
