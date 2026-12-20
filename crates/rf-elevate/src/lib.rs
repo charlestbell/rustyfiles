@@ -224,6 +224,28 @@ pub fn charge_limit_from(function_list: u8, status: u8) -> ChargeLimit {
     }
 }
 
+/// Acer Care Center's settings file (`%ProgramData%\Acer\CC\settings.json`) with its saved health mode set to `on`: the number
+/// after `"BatteryHealthy":` becomes 1 or 0, every other byte stays as it was. `None` when there is nothing to change: no such key,
+/// no plain number after it, or the number is already the one asked for.
+///
+/// WHY: Care Center's service (AcerCCAgent) keeps its own copy of the health mode and, when the BIOS or Windows version changed,
+/// "re-applies saved BIOS settings" at the start. A limit turned on here was turned off again by the first Windows update's restart
+/// (KB5143899 on an Aspire A514-56P, where Care Center had saved 0); with the saved value kept in step it is applied as asked.
+pub fn care_center_with_health_mode(text: &str, on: bool) -> Option<String> {
+    let key = "\"BatteryHealthy\"";
+    let after_key = text.find(key)? + key.len();
+    let rest = &text[after_key..];
+    let colon = rest.len() - rest.trim_start().len();
+    let rest = rest.trim_start().strip_prefix(':')?;
+    let start = after_key + colon + 1 + (rest.len() - rest.trim_start().len());
+    let digits = text[start..].bytes().take_while(u8::is_ascii_digit).count();
+    let want = if on { "1" } else { "0" };
+    if digits == 0 || &text[start..start + digits] == want {
+        return None;
+    }
+    Some(format!("{}{want}{}", &text[..start], &text[start + digits..]))
+}
+
 /// The answer to `chargelimit`.
 pub fn charge_limit_answer(c: ChargeLimit) -> &'static str {
     match c {
@@ -608,6 +630,25 @@ mod tests {
             "chargelimit calibrate", "chargelimit on off", "Chargelimit", " chargelimit", "chargelimit\ton", "chargelimit on\nversion",
         ] {
             assert_eq!(Request::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn care_center_keeps_the_health_mode_that_was_turned_here() {
+        // the file as Care Center 1.4.50 writes it (CRLF, two spaces), versions left as they are
+        let file = "{\r\n  \"BIOSVersion\": \"V1.58\",\r\n  \"WindowsVersion\": \"26H2 26300.10253\",\r\n  \"BatteryHealthy\": 0\r\n}";
+        let on = care_center_with_health_mode(file, true).unwrap();
+        assert_eq!(on, file.replace("\"BatteryHealthy\": 0", "\"BatteryHealthy\": 1"));
+        assert_eq!(care_center_with_health_mode(&on, false).as_deref(), Some(file));
+        // already as asked: the file is not written
+        assert_eq!(care_center_with_health_mode(file, false), None);
+        assert_eq!(care_center_with_health_mode(&on, true), None);
+        // other spacing and a following key
+        assert_eq!(care_center_with_health_mode("{\"BatteryHealthy\":0,\"X\":2}", true).as_deref(), Some("{\"BatteryHealthy\":1,\"X\":2}"));
+        assert_eq!(care_center_with_health_mode("{\"BatteryHealthy\" :  1}", false).as_deref(), Some("{\"BatteryHealthy\" :  0}"));
+        // nothing that is not the plain number is touched
+        for odd in ["{}", "{\"BatteryHealthy\": \"0\"}", "{\"BatteryHealthy\": {\"Healthy\": 0}}", "{\"BatteryHealthy\"}", "{\"BatteryHealthy\": }", ""] {
+            assert_eq!(care_center_with_health_mode(odd, true), None, "{odd:?}");
         }
     }
 
