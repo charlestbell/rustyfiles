@@ -141,7 +141,7 @@ fn hidden(part: &str, cx: &App) -> bool {
     without(part) || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_hidden.iter().any(|h| h == part))
 }
 
-/// Whether the battery's list has the charge limit's row: the firmware has the function and the helper could read it.
+/// Whether the battery's list has the charge limit's row: the firmware has the function and it could be read.
 fn has_charge_limit(cx: &App) -> bool {
     matches!(sysstate::charge_limit(cx), Some(rf_elevate::ChargeLimit::On | rf_elevate::ChargeLimit::Off))
 }
@@ -2187,7 +2187,7 @@ impl CcView {
     }
 
     /// The battery: its state as the island's button says it, the charge limit's switch when the firmware has one (read and turned
-    /// through the administrator helper: `sysstate::set_charge_limit`), Windows' power page.
+    /// by `sysstate`), Windows' power page.
     fn detail_battery(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let b = self.battery.unwrap_or_default();
         let mut rows = vec![self.detail_row(("cc-battery-state", 0), Some(cc_model::battery_icon(&b, sysstate::charge_limited(cx))), sysstate::battery_tip(cx), None, None, look, None, cx)];
@@ -2196,15 +2196,16 @@ impl CcView {
             // (while the helper has not answered a turn, the switch shows what was asked and takes no second press)
             let busy = cx.try_global::<SysState>().is_some_and(|s| s.charge_ask.is_some());
             let switch = crate::liquid::switch_track_scaled("cc-charge-limit-switch".into(), &look.theme, on, busy, 0.75, move |_, cx| sysstate::set_charge_limit(!on, cx));
-            // (one line like the rows around it, the 80 % as their quiet note, the switch at the right where the head's switches sit; two
-            // lines did not fit the row's height, which `cc_model` counts)
+            let at = cx.try_global::<SysState>().and_then(|s| s.charge_limit_at).map(|p| format!("{p} %"));
+            // (one line like the rows around it, the 80 % as their quiet note where it is known, the switch at the right where the
+            // head's switches sit; two lines did not fit the row's height, which `cc_model` counts)
             let body = h_flex()
                 .flex_1()
                 .min_w_0()
                 .gap(px(8.))
                 .items_center()
                 .child(div().flex_1().min_w_0().truncate().child(t!("Charge limit")))
-                .child(div().flex_shrink_0().text_xs().text_color(look.pal.text_secondary().hsla()).child("80 %"))
+                .children(at.map(|at| div().flex_shrink_0().text_xs().text_color(look.pal.text_secondary().hsla()).child(at)))
                 .child(switch);
             rows.push(self.detail_row_body(("cc-charge-limit", 0), Some(L::ShieldCheck), body, None, None, look, None, cx));
         }

@@ -21,11 +21,13 @@ pub struct SysState {
     pub network: Option<NetworkSnapshot>,
     /// The battery as last read (issue 149: the dock had no battery symbol, and Windows' own is not shown while it runs).
     pub battery: rf_win::sysstatus::power::BatterySnapshot,
-    /// The battery's charge limit (an Acer laptop's firmware stops charging at 80 %), read through the administrator helper at the
+    /// The battery's charge limit (an Acer or Lenovo laptop's firmware stops charging early; `read_limit` says how), read at the
     /// start and after each turn: `None` while it is not known (no helper, an old one, no answer), and then nothing of it is shown.
     pub charge_limit: Option<rf_elevate::ChargeLimit>,
     /// What the last turn of the charge limit asked for, while the helper has not answered yet.
     pub charge_ask: Option<bool>,
+    /// Where the limit stops charging, in percent; `None` where the firmware does not say (Lenovo's: 60 to 80, by the model).
+    pub charge_limit_at: Option<u8>,
     _subs: Vec<Subscription>,
 }
 
@@ -57,7 +59,7 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
             let _ = to_power.unbounded_send(Event::Power(b));
         }));
     }
-    cx.set_global(SysState { audio: audio::snapshot(), network: network::snapshot(), battery, charge_limit: None, charge_ask: None, _subs: subs });
+    cx.set_global(SysState { audio: audio::snapshot(), network: network::snapshot(), battery, charge_limit: None, charge_ask: None, charge_limit_at: None, _subs: subs });
     if laptop {
         read_charge_limit(cx);
     }
@@ -143,14 +145,38 @@ fn limited_of(s: &SysState) -> bool {
     s.charge_ask.unwrap_or(s.charge_limit == Some(rf_elevate::ChargeLimit::On))
 }
 
-/// Reads the charge limit through the administrator helper (off this thread: it starts the helper's task) and keeps it. Asked at the
+/// The charge limit and where it stops: from Lenovo's own driver, which answers any program, else through the administrator helper
+/// (Acer's). Blocking: not on the interface's thread.
+fn read_limit() -> (Option<rf_elevate::ChargeLimit>, Option<u8>) {
+    match rf_win::sysstatus::lenovo_charge::read() {
+        Some(on) => (Some(limit_of(on)), None),
+        None => (crate::admin_helper::charge_limit(), Some(cc_model::CHARGE_LIMIT_PERCENT)),
+    }
+}
+
+/// Turns the charge limit on or off where [`read_limit`] reads it; the state the firmware has afterwards. Blocking.
+fn write_limit(on: bool) -> Option<rf_elevate::ChargeLimit> {
+    match rf_win::sysstatus::lenovo_charge::set(on) {
+        Some(now) => Some(limit_of(now)),
+        None => crate::admin_helper::set_charge_limit(on),
+    }
+}
+
+fn limit_of(on: bool) -> rf_elevate::ChargeLimit {
+    if on { rf_elevate::ChargeLimit::On } else { rf_elevate::ChargeLimit::Off }
+}
+
+/// Reads the charge limit (`read_limit`, off this thread: it may start the helper's task) and keeps it. Asked at the
 /// dock's start and when the battery's list is opened (the switch in Settings may have been turned meanwhile).
 pub fn read_charge_limit(cx: &mut App) {
     cx.spawn(async move |cx| {
-        let c = cx.background_executor().spawn(async { crate::admin_helper::charge_limit() }).await;
+        let (c, at) = cx.background_executor().spawn(async { read_limit() }).await;
         let _ = cx.update(|cx| {
             if cx.try_global::<SysState>().is_some_and(|s| s.charge_limit != c) {
-                cx.update_global::<SysState, _>(|s, _| s.charge_limit = c);
+                cx.update_global::<SysState, _>(|s, _| {
+                    s.charge_limit = c;
+                    s.charge_limit_at = at;
+                });
                 // (the island's symbol and the control centre, which observes the global)
                 cx.refresh_windows();
             }
@@ -159,7 +185,7 @@ pub fn read_charge_limit(cx: &mut App) {
     .detach();
 }
 
-/// Turns the charge limit on or off through the helper. The switch shows what was asked at once; once the helper answers, what the
+/// Turns the charge limit on or off (`write_limit`). The switch shows what was asked at once; once the answer is there, what the
 /// firmware has (read back after the write).
 pub fn set_charge_limit(on: bool, cx: &mut App) {
     if cx.try_global::<SysState>().is_none_or(|s| s.charge_ask.is_some()) {
@@ -168,11 +194,11 @@ pub fn set_charge_limit(on: bool, cx: &mut App) {
     cx.update_global::<SysState, _>(|s, _| s.charge_ask = Some(on));
     cx.refresh_windows();
     cx.spawn(async move |cx| {
-        let c = cx.background_executor().spawn(async move { crate::admin_helper::set_charge_limit(on) }).await;
+        let c = cx.background_executor().spawn(async move { write_limit(on) }).await;
         // (no answer: read it again rather than keep showing what was asked)
         let c = match c {
             Some(c) => Some(c),
-            None => cx.background_executor().spawn(async { crate::admin_helper::charge_limit() }).await,
+            None => cx.background_executor().spawn(async { read_limit().0 }).await,
         };
         let _ = cx.update(|cx| {
             cx.update_global::<SysState, _>(|s, _| {
