@@ -2196,7 +2196,12 @@ impl CcView {
             // (while the helper has not answered a turn, the switch shows what was asked and takes no second press)
             let busy = cx.try_global::<SysState>().is_some_and(|s| s.charge_ask.is_some());
             let switch = crate::liquid::switch_track_scaled("cc-charge-limit-switch".into(), &look.theme, on, busy, 0.75, move |_, cx| sysstate::set_charge_limit(!on, cx));
-            let at = cx.try_global::<SysState>().and_then(|s| s.charge_limit_at).map(|p| format!("{p} %"));
+            let percent = cx.try_global::<SysState>().and_then(|s| s.charge_limit_at);
+            let at = percent.map(|p| format!("{p} %"));
+            let tip: SharedString = match percent {
+                Some(p) => t!("Şarjı {p} düzeyinde durdurur; böylece pil daha yavaş yıpranır. Tam şarj gerektiğinde kapatın.").replace("{p}", &(Words::current().pct)(p)).into(),
+                None => t!("Şarjı pil dolmadan durdurur (dizüstü bilgisayara göre %60 ile %80 arasında); böylece pil daha yavaş yıpranır. Tam şarj gerektiğinde kapatın.").into(),
+            };
             // (one line like the rows around it, the 80 % as their quiet note where it is known, the switch at the right where the
             // head's switches sit; two lines did not fit the row's height, which `cc_model` counts)
             let body = h_flex()
@@ -2207,7 +2212,9 @@ impl CcView {
                 .child(div().flex_1().min_w_0().truncate().child(t!("Charge limit")))
                 .children(at.map(|at| div().flex_shrink_0().text_xs().text_color(look.pal.text_secondary().hsla()).child(at)))
                 .child(switch);
-            rows.push(self.detail_row_body(("cc-charge-limit", 0), Some(L::ShieldCheck), body, None, None, look, None, cx));
+            let row = self.detail_row_body(("cc-charge-limit", 0), Some(L::ShieldCheck), body, None, None, look, None, cx);
+            // (what the limit is, wherever on the row the pointer rests: the shield, the words or the switch)
+            rows.push(div().id("cc-charge-limit-tip").flex_shrink_0().tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)).child(row).into_any_element());
         }
         rows.push(self.detail_link("cc-battery-settings", t!("Güç ve pil ayarları"), "ms-settings:powersleep", look, cx));
         (self.detail_head(t!("Pil").to_string(), None, look, cx), rows)
