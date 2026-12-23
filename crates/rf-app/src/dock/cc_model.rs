@@ -1055,6 +1055,8 @@ pub fn battery_badge(s: &BatterySnapshot, limited: bool) -> Option<L> {
 pub enum BatteryTone {
     Plain,
     Charging,
+    /// Held by the charge limit (the battery block's blue: `battery_block`; `battery_tone` never says it).
+    Protected,
     Low,
     Critical,
 }
@@ -1067,27 +1069,29 @@ pub struct BatteryBlock {
     pub fill: f32,
     /// The number in it ("85"), without the percent sign as on the phone; empty when Windows does not know the level.
     pub number: String,
-    /// A bolt while it charges, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
-    /// battery saver.
+    /// A bolt while it charges, the shield while the charge limit holds it, an exclamation mark (`L::TriangleAlert`, drawn as a bare
+    /// "!") when it is all but empty, a leaf with battery saver.
     pub glyph: Option<L>,
-    /// The fill's colour: the text's, green while it charges, orange and red as it runs low.
+    /// The fill's colour: the text's, green while it charges, blue while the limit holds it, orange and red as it runs low.
     pub tone: BatteryTone,
 }
 
-pub fn battery_block(s: &BatterySnapshot) -> BatteryBlock {
-    let tone = battery_tone(s);
+pub fn battery_block(s: &BatterySnapshot, limited: bool) -> BatteryBlock {
+    let held = battery_held(s, limited);
+    // (held at the limit the firmware may still say "charging": it is not, so not green but the charge limit's blue)
+    let tone = if held { BatteryTone::Protected } else { battery_tone(s) };
     BatteryBlock {
         fill: s.percent.map_or(0.0, |p| f32::from(p.min(100)) / 100.0),
         number: s.percent.map(|p| p.to_string()).unwrap_or_default(),
         // (the block shows no symbol, so the bolt is its picture too; and with the red fill only a sliver wide, the "!" is what
         // says the battery is all but empty, as the plain symbol's warning battery does. It wins over battery saver's leaf, which
         // Windows turns on by itself at 20 % and so would always be there by then.)
-        glyph: if s.charging {
+        glyph: if s.charging && !held {
             Some(L::Zap)
         } else if tone == BatteryTone::Critical {
             Some(L::TriangleAlert)
         } else {
-            s.saver.then_some(L::Leaf)
+            battery_badge(s, limited)
         },
         tone,
     }
@@ -1851,20 +1855,25 @@ mod tests {
 
     #[test]
     fn the_battery_block_fills_to_the_level_and_says_the_state_before_the_number() {
-        let full = battery_block(&bat(Some(80), false, true, false));
+        let full = battery_block(&bat(Some(80), false, true, false), false);
         assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: None, tone: BatteryTone::Plain });
-        let charging = battery_block(&bat(Some(45), true, true, false));
+        // held by the charge limit, also where the firmware still says it is charging: the shield and blue, not the bolt and green
+        for charging in [false, true] {
+            let held = battery_block(&bat(Some(80), charging, true, false), true);
+            assert_eq!((held.glyph, held.tone), (Some(L::ShieldCheck), BatteryTone::Protected));
+        }
+        let charging = battery_block(&bat(Some(45), true, true, false), true);
         assert_eq!((charging.glyph, charging.tone), (Some(L::Zap), BatteryTone::Charging));
-        let low = battery_block(&bat(Some(12), false, false, false));
+        let low = battery_block(&bat(Some(12), false, false, false), false);
         assert_eq!((low.glyph, low.tone, low.number.as_str()), (Some(L::TriangleAlert), BatteryTone::Critical, "12"));
-        assert_eq!(battery_block(&bat(Some(30), false, false, true)).glyph, Some(L::Leaf));
+        assert_eq!(battery_block(&bat(Some(30), false, false, true), false).glyph, Some(L::Leaf));
         // all but empty with battery saver on (Windows turns it on by itself): the "!" and not the leaf
-        assert_eq!(battery_block(&bat(Some(9), false, false, true)).glyph, Some(L::TriangleAlert));
+        assert_eq!(battery_block(&bat(Some(9), false, false, true), false).glyph, Some(L::TriangleAlert));
         // low but not yet red keeps the leaf
-        assert_eq!(battery_block(&bat(Some(20), false, false, true)).glyph, Some(L::Leaf));
+        assert_eq!(battery_block(&bat(Some(20), false, false, true), false).glyph, Some(L::Leaf));
         // charging at a low level is the bolt
-        assert_eq!(battery_block(&bat(Some(11), true, true, false)).glyph, Some(L::Zap));
-        let unknown = battery_block(&bat(None, false, true, false));
+        assert_eq!(battery_block(&bat(Some(11), true, true, false), false).glyph, Some(L::Zap));
+        let unknown = battery_block(&bat(None, false, true, false), false);
         assert_eq!((unknown.fill, unknown.number.as_str()), (0.0, ""));
     }
 

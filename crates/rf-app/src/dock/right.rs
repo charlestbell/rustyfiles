@@ -796,7 +796,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         .active(move |s| s.bg(pressed));
     if let Some(snap) = snap.filter(|_| block) {
         let button = if battery_block_wide(cx) { button.w(px(plan::BATTERY_BLOCK_BUTTON * k)) } else { button };
-        return button.child(battery_level_block(&super::cc_model::battery_block(&snap), pal, k)).into_any_element();
+        return button.child(battery_level_block(&super::cc_model::battery_block(&snap, super::sysstate::charge_limited(cx)), pal, k)).into_any_element();
     }
     let Some(snap) = snap.filter(|_| level) else {
         let Some(badge) = badge else { return icon_button("dock-battery", icon, pal, k).into_any_element() };
@@ -807,7 +807,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
     let held = super::cc_model::battery_held(&snap, super::sysstate::charge_limited(cx));
     let tone = if held { super::cc_model::BatteryTone::Plain } else { super::cc_model::battery_tone(&snap) };
     let color: gpui::Hsla = match tone {
-        super::cc_model::BatteryTone::Plain => pal.text().hsla(),
+        super::cc_model::BatteryTone::Plain | super::cc_model::BatteryTone::Protected => pal.text().hsla(),
         super::cc_model::BatteryTone::Charging => gpui::rgb(0x3fb950).into(),
         super::cc_model::BatteryTone::Low => gpui::rgb(0xf0a030).into(),
         super::cc_model::BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
@@ -841,6 +841,7 @@ fn battery_level_block(b: &super::cc_model::BatteryBlock, pal: Palette, k: f32) 
     let fill: Hsla = match b.tone {
         BatteryTone::Plain => pal.text().hsla(),
         BatteryTone::Charging => gpui::rgb(0x3fb950).into(),
+        BatteryTone::Protected => gpui::rgb(PROTECTED_BLUE).into(),
         BatteryTone::Low => gpui::rgb(0xf0a030).into(),
         BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
     };
@@ -877,6 +878,7 @@ fn battery_level_block(b: &super::cc_model::BatteryBlock, pal: Palette, k: f32) 
     .size_full();
     let glyph = b.glyph.map(|g| match g {
         L::Zap => filled_bolt(ink, 11. * k),
+        L::ShieldCheck => bold_shield(ink, 11. * k),
         L::TriangleAlert => bold_exclamation(ink, 11. * k),
         _ => Icon::new(g).size(px(11. * k)).text_color(ink).into_any_element(),
     });
