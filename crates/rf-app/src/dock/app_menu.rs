@@ -412,6 +412,8 @@ pub struct MenuView {
     /// Lines whose icon could not be drawn: they wear the app's icon instead.
     failed: HashSet<String>,
     asked: HashSet<String>,
+    /// An entry is being pinned or unpinned: its row still shows the old state, so another click waits for the new list.
+    pinning: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -430,6 +432,7 @@ impl MenuView {
             entry_icons: HashMap::new(),
             failed: HashSet::new(),
             asked: HashSet::new(),
+            pinning: false,
             _tasks: Vec::new(),
         }
     }
@@ -463,6 +466,7 @@ impl MenuView {
         self.closing = false;
         // (a menu that moves from one icon to another does not ease in again from nothing)
         self.anim = Some((Instant::now(), true));
+        self.pinning = false;
         self._tasks.clear();
         self.asked.clear();
         cx.notify();
@@ -570,6 +574,9 @@ impl MenuView {
     fn hover(&mut self, id: RowId, on: bool, cx: &mut Context<Self>) {
         let Some(a) = self.active.as_mut() else { return };
         if on {
+            if a.menu.highlighted() == Some(id) {
+                return;
+            }
             a.menu.hover(Some(id));
         } else if a.menu.highlighted() == Some(id) {
             a.menu.hover(None);
@@ -577,6 +584,38 @@ impl MenuView {
             return;
         }
         cx.notify();
+    }
+
+    /// The pin at the end of a jump-list row: pins the entry to the app's list or takes it off. The menu stays open and shows the new
+    /// list, as the taskbar's does.
+    fn toggle_pin(&mut self, section: usize, entry: usize, cx: &mut Context<Self>) {
+        if !self.live() || self.pinning {
+            return;
+        }
+        let Some(a) = self.active.as_ref() else { return };
+        let Some((action, pinned)) = a.sections.get(section).and_then(|s| s.entries.get(entry)).and_then(|e| Some((e.action.clone(), e.pinned?))) else { return };
+        let jump = a.jump.clone();
+        let serial = cx.try_global::<MenuHost>().map_or(0, |h| h.serial);
+        self.pinning = true;
+        cx.spawn(async move |this, cx| {
+            let sections = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Err(e) = jump_source::set_pinned(&jump, &action, !pinned) {
+                        log::warn!("dock: a jump-list entry could not be {}: {e:#}", if pinned { "unpinned" } else { "pinned" });
+                    }
+                    jump_source::sections(&jump)
+                })
+                .await;
+            cx.update(|cx| {
+                // (a menu opened for another app meanwhile has its own list and its own state)
+                if cx.try_global::<MenuHost>().is_some_and(|h| h.serial == serial) {
+                    let _ = this.update(cx, |me, _| me.pinning = false);
+                    sections_arrived(serial, sections, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// A row was chosen (a click, or Enter on the highlighted one): do it, and put the menu away.
@@ -767,6 +806,10 @@ impl MenuView {
             (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
             (None, None) => div().size(px(16.)).into_any_element(),
         };
+        let pin = match id {
+            RowId::Entry(s, e) if hot => self.active.as_ref().and_then(|a| a.sections.get(s)?.entries.get(e)?.pinned).map(|p| (s, e, p)),
+            _ => None,
+        };
         h_flex()
             .id(match id {
                 RowId::Entry(s, e) => ElementId::from(("menu-entry", s * 1000 + e)),
@@ -784,7 +827,29 @@ impl MenuView {
             .when(hot, move |d| d.bg(hover))
             .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(lead))
             .child(div().flex_1().min_w_0().truncate().child(label))
+            .when_some(pin, |d, (s, e, pinned)| {
+                d.child(
+                    div()
+                        .id("menu-entry-pin")
+                        .size(px(24.))
+                        .mr(px(-6.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .hover(move |d| d.bg(hover))
+                        .child(Icon::new(if pinned { L::PinOff } else { L::Pin }).size(icon::MD).text_color(text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // (the row under it opens the entry)
+                            cx.stop_propagation();
+                            this.toggle_pin(s, e, cx);
+                        })),
+                )
+            })
             .on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover(id, *on, cx)))
+            // (after a pin the rows change under a pointer that stays where it is: no row was entered, but the next move is on one)
+            .on_mouse_move(cx.listener(move |this, _, _, cx| this.hover(id, true, cx)))
             .on_click(cx.listener(move |this, _, _, cx| this.choose(id, cx)))
             .into_any_element()
     }

@@ -66,6 +66,8 @@ pub struct Entry {
     /// The line's own icon, when it has one (a task's, a recent document's). `None`: the entry names nothing the icon reader can draw
     /// (a packaged app's task whose link is an execution alias or a package resource), and the menu shows the app's own icon.
     pub icon: Option<IconSource>,
+    /// Whether the entry is pinned to the app's list; `None` for one that cannot be (a task, or a Windows that does not let us).
+    pub pinned: Option<bool>,
     pub action: Action,
 }
 
@@ -85,23 +87,25 @@ pub fn sections(app: &JumpApp) -> Vec<Section> {
     }
     let list = rf_win::jumplists::read(&key, PER_PART);
     let mut out: Vec<Section> = Vec::new();
-    let mut push = |title: String, items: &[JumpItem]| {
+    let can_pin = rf_win::jumplists::pin::available();
+    let mut push = |title: String, items: &[JumpItem], pinned: Option<bool>| {
+        let pinned = pinned.filter(|_| can_pin);
         // (a line between groups of tasks starts a new block without a heading)
         let mut title = Some(title);
         for group in items.split(|i| matches!(i.target, JumpTarget::Separator)) {
-            let entries: Vec<Entry> = group.iter().filter_map(|i| Some(Entry { title: i.title.clone(), icon: i.icon.clone(), action: encode(&i.target)? })).collect();
+            let entries: Vec<Entry> = group.iter().filter_map(|i| Some(Entry { title: i.title.clone(), icon: i.icon.clone(), pinned, action: encode(&i.target)? })).collect();
             if !entries.is_empty() {
                 out.push(Section { title: title.take(), entries });
             }
         }
     };
-    push(t!("Sabitlenenler").to_string(), &list.pinned);
+    push(t!("Sabitlenenler").to_string(), &list.pinned, Some(true));
     for c in &list.custom {
-        push(c.name.clone(), &c.items);
+        push(c.name.clone(), &c.items, Some(false));
     }
     let automatic = if list.which == Which::Frequent { t!("Sık kullanılanlar") } else { t!("Son kullanılanlar") };
-    push(automatic.to_string(), list.automatic());
-    push(t!("Görevler").to_string(), &list.tasks);
+    push(automatic.to_string(), list.automatic(), Some(false));
+    push(t!("Görevler").to_string(), &list.tasks, None);
     out
 }
 
@@ -150,6 +154,12 @@ fn decode(a: &Action) -> Option<JumpTarget> {
 pub fn run(_app: &JumpApp, action: &Action) -> anyhow::Result<()> {
     let target = decode(action).ok_or_else(|| anyhow::anyhow!("not an entry of a jump list"))?;
     rf_win::jumplists::open(&JumpItem { title: String::new(), icon: None, target })
+}
+
+/// Pins an entry to the app's jump list or takes it off: Windows' own list, so the taskbar shows the same. Blocks: a worker thread only.
+pub fn set_pinned(app: &JumpApp, action: &Action, pinned: bool) -> anyhow::Result<()> {
+    let target = decode(action).ok_or_else(|| anyhow::anyhow!("not an entry of a jump list"))?;
+    rf_win::jumplists::pin::set_pinned(&app_key(app), &target, pinned)
 }
 
 #[cfg(test)]
