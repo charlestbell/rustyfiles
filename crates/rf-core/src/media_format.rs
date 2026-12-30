@@ -1,0 +1,1100 @@
+//! Which codec a video or sound file holds ("H.264", "ProRes 422 HQ", "AV1"), for the Format line of the preview pane.
+//!
+//! The extension names the box and not what is in it: an .mp4 can hold H.264, HEVC or AV1, a .mov can hold ProRes, and an .m4a
+//! can hold AAC or lossless ALAC. Only headers are read: MP4 / MOV, Matroska / WebM, AVI, WMV / WMA (ASF), FLV, MPEG transport and
+//! program streams, MXF, Ogg, R3D, RealMedia, NSV, DV and a few old ones. A file with a picture gives its video codec. A name that
+//! is not known here is shown as the four letters the file has.
+//!
+//! A camera's raw photo is named after its maker ("Canon RAW"), a .dng "Digital Negative".
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::media_duration::{ebml_elem_at, find_iso_box, read_at, read_ebml_id, read_ebml_size, read_iso_box};
+
+type Name = Cow<'static, str>;
+
+/// How much of a file without a table of contents at its start (MPEG streams, MXF) is searched for its codec.
+const HEAD: usize = 1 << 20;
+/// A track's description is far smaller than this; a broken length must not ask for more.
+const ENTRY_MAX: u64 = 4096;
+
+/// The codec's name; `None` for a file not read here, or one whose extension already is the format (MP3, FLAC, WAV).
+pub fn format_name(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    // bare pictures without any header: the name is all there is to go by
+    if ext == "yuv" && len > 0 {
+        return Some("Uncompressed YUV".into());
+    }
+    if let Some(brand) = raw_brand(&ext) {
+        return raw_photo(&mut f, len, &ext, brand);
+    }
+    format_name_of(&mut f, len, is_sound_ext(&ext))
+}
+
+/// Whether the preview asks for a format although the file list counts this ending as neither video nor sound.
+pub fn is_other_media_ext(ext: &str) -> bool {
+    is_other_video_ext(ext) || raw_brand(ext).is_some()
+}
+
+/// Names of video and sound files that the file list's kinds do not count as either, and that are read here all the same.
+/// Some mean something else more often (.ts is TypeScript, .mod a module): only the bytes give such a file a format.
+fn is_other_video_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "ogv" | "asf" | "m2v" | "m1v" | "vob" | "3g2" | "f4v" | "f4p" | "f4a" | "f4b" | "divx" | "m4b" | "m4p" | "mka" | "oga" | "mp2" | "mpe" | "mpv"
+            | "ts" | "mod" | "svi" | "dv" | "crm" | "yuv" | "rm" | "rmvb" | "nsv" | "roq" | "amv" | "mng" | "gifv" | "qt" | "drc" | "viv"
+            | "ari" | "264" | "h264" | "265" | "h265" | "hevc"
+    )
+}
+
+/// In a sound file the pictures are its cover or its chapters, never the format somebody asks about.
+fn is_sound_ext(ext: &str) -> bool {
+    matches!(ext, "m4a" | "m4b" | "m4p" | "f4a" | "f4b" | "mka" | "wma" | "ogg" | "oga" | "opus")
+}
+
+/// [`format_name`] from any reader of `len` bytes. `sound`: the file is named as a sound file.
+pub fn format_name_of<R: Read + Seek>(r: &mut R, len: u64, sound: bool) -> Option<String> {
+    let mut head = [0u8; 16];
+    read_at(r, 0, &mut head)?;
+    let mut found = Found::default();
+    match head {
+        [0x1A, 0x45, 0xDF, 0xA3, ..] => matroska(r, len, &mut found)?,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', ..] => avi(&start(r, 256 << 10)?, &mut found),
+        ASF_HEADER => asf(r, len, &mut found)?,
+        [b'F', b'L', b'V', ..] => found.video(flv(r, len)?),
+        [b'O', b'g', b'g', b'S', ..] => ogg(&start(r, 4096)?, &mut found),
+        [_, _, _, _, b'R', b'E', b'D', b'1' | b'2', ..] => found.video("REDCODE RAW".into()),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'M', b'V', ..] => found.video("AMV".into()),
+        [b'.', b'R', b'M', b'F', ..] => real_media(&start(r, 64 << 10)?, &mut found)?,
+        [b'N', b'S', b'V', b'f' | b's', ..] => nsv(&start(r, HEAD)?, &mut found)?,
+        [0x84, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, ..] => found.video("RoQ".into()),
+        [b'A', b'R', b'R', b'I', ..] => found.video("ARRIRAW".into()),
+        [0x8A, b'M', b'N', b'G', ..] => found.video("MNG".into()),
+        [b'B', b'B', b'C', b'D', ..] => found.video("Dirac".into()),
+        [0, _, _, b'\r', b'\n', b'V', b'e', b'r', b's', b'i', b'o', b'n', b':', b'V', b'i', b'v'] => found.video("Vivo".into()),
+        [0, 0, 1, 0xBA | 0xB3, ..] => found.video(raw_stream(&start(r, HEAD)?)?.into()),
+        [0x06, 0x0E, 0x2B, 0x34, ..] => found.video(mxf(&start(r, HEAD)?)?),
+        [_, _, _, _, k @ ..] if ISO_FIRST.iter().any(|b| k.starts_with(*b)) => iso(r, len, &mut found)?,
+        _ => {
+            let b = start(r, HEAD)?;
+            match transport_stream(&b) {
+                Some(name) => found.video(name),
+                None if is_mp2(&b) => found.sound("MP2".into()),
+                None => found.video(dv(&b).or_else(|| raw_stream(&b))?.into()),
+            }
+        }
+    }
+    found.pick(sound).map(Cow::into_owned)
+}
+
+/// The boxes an MP4 or MOV file starts with.
+const ISO_FIRST: [&[u8]; 8] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid"];
+
+/// The first track of each kind.
+#[derive(Default)]
+struct Found {
+    video: Option<Name>,
+    /// A track of JPEG or PNG pictures: the video of an old camera, or only the chapter pictures beside the real one.
+    stills: Option<Name>,
+    sound: Option<Name>,
+}
+
+impl Found {
+    fn video(&mut self, name: Name) {
+        let slot = if matches!(&*name, "MJPEG" | "PNG") { &mut self.stills } else { &mut self.video };
+        slot.get_or_insert(name);
+    }
+
+    fn sound(&mut self, name: Name) {
+        self.sound.get_or_insert(name);
+    }
+
+    fn pick(self, sound: bool) -> Option<Name> {
+        let picture = self.video.or(self.stills);
+        if sound { self.sound.or(picture) } else { picture.or(self.sound) }
+    }
+}
+
+/// Up to `max` bytes from the start of the file.
+fn start<R: Read + Seek>(r: &mut R, max: usize) -> Option<Vec<u8>> {
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let mut out = Vec::new();
+    r.take(max as u64).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn bytes_at<R: Read + Seek>(r: &mut R, from: u64, to: u64) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; to.checked_sub(from)?.min(ENTRY_MAX) as usize];
+    read_at(r, from, &mut buf)?;
+    Some(buf)
+}
+
+fn four(b: &[u8], at: usize) -> Option<[u8; 4]> {
+    b.get(at..at + 4)?.try_into().ok()
+}
+
+fn le16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    four(b, at).map(u32::from_le_bytes)
+}
+
+fn find(b: &[u8], what: &[u8]) -> Option<usize> {
+    b.windows(what.len()).position(|w| w == what)
+}
+
+/// A video codec from its four letters, as MP4, MOV, AVI and WMV files carry them. The letters are compared in upper case: the
+/// same codec is written both ways.
+fn video_name(code: [u8; 4]) -> Option<Name> {
+    let upper = code.map(|b| b.to_ascii_uppercase());
+    let known = match &upper {
+        b"AVC1" | b"AVC2" | b"AVC3" | b"AVC4" | b"H264" | b"X264" | b"DAVC" | b"DVA1" | b"DVAV" | b"AVIN" => "H.264",
+        // AVC-Intra
+        [b'A', b'I', b'1' | b'2' | b'5', _] => "H.264",
+        b"HVC1" | b"HEV1" | b"HEVC" | b"H265" | b"X265" | b"DVHE" | b"LHV1" | b"LHE1" => "HEVC",
+        b"VVC1" | b"VVI1" => "VVC",
+        b"AV01" => "AV1",
+        b"AV02" => "AV2",
+        b"VP80" | b"VP08" => "VP8",
+        b"VP90" | b"VP09" => "VP9",
+        b"VP30" | b"VP31" => "VP3",
+        b"VP50" => "VP5",
+        b"VP60" | b"VP61" | b"VP62" | b"VP6F" | b"VP6A" => "VP6",
+        b"APCO" => "ProRes 422 Proxy",
+        b"APCS" => "ProRes 422 LT",
+        b"APCN" => "ProRes 422",
+        b"APCH" => "ProRes 422 HQ",
+        b"AP4H" | b"AP4C" => "ProRes 4444",
+        b"AP4X" => "ProRes 4444 XQ",
+        b"APRN" => "ProRes RAW",
+        b"APRH" => "ProRes RAW HQ",
+        b"AVDN" => "DNxHD",
+        b"AVDH" => "DNxHR",
+        b"CFHD" => "CineForm",
+        // the Nikon ZR's .R3D files, which are MP4 inside
+        b"NR3D" => "R3D NE",
+        b"CRAW" => "Cinema RAW Light",
+        [b'B', b'R', b'L' | b'X' | b'S' | b'V' | b'H', _] => "Blackmagic RAW",
+        b"WMV1" => "WMV 7",
+        b"WMV2" => "WMV 8",
+        b"WMV3" | b"WMVP" | b"WVP2" => "WMV 9",
+        b"WVC1" | b"WMVA" | b"VC-1" | b"OVC1" => "VC-1",
+        b"MSS1" | b"MSS2" => "Windows Media Screen",
+        b"M1V " | b"MPG1" => "MPEG-1",
+        b"M2V1" | b"MPG2" | b"MP2V" | b"AVMP" => "MPEG-2",
+        // HDV, XDCAM and IMX, whose last letters are the size and the frame rate
+        [b'H', b'D', b'V', _] | [b'X', b'D', b'V' | b'H' | b'5', _] | [b'M', b'X', b'3'..=b'5', b'N' | b'P'] => "MPEG-2",
+        b"MP4V" | b"FMP4" | b"MP4S" | b"M4S2" => "MPEG-4",
+        b"XVID" => "Xvid",
+        b"DIVX" | b"DX50" => "DivX",
+        b"MPG4" | b"MP41" | b"MP42" | b"MP43" | b"DIV3" | b"DIV4" => "MS MPEG-4",
+        b"H263" | b"S263" | b"U263" => "H.263",
+        b"H261" => "H.261",
+        b"JPEG" | b"MJPG" | b"MJPA" | b"MJPB" | b"AVDJ" => "MJPEG",
+        b"MJP2" | b"MJ2C" => "JPEG 2000",
+        b"PNG " => "PNG",
+        b"DVSD" | b"DVSL" | b"DVHD" | b"DVC " | b"DVCP" | b"AVDV" | b"AVD1" => "DV",
+        b"DV5N" | b"DV5P" | b"DVPP" => "DVCPRO",
+        [b'D', b'V', b'H', b'1'..=b'6' | b'P' | b'Q'] => "DVCPRO HD",
+        b"ICOD" => "Apple Intermediate Codec",
+        b"RLE " => "QuickTime Animation",
+        b"SMC " => "QuickTime Graphics",
+        b"RLE1" => "SGI RLE",
+        b"SVQ1" => "Sorenson Video",
+        b"SVQ3" => "Sorenson Video 3",
+        b"CVID" => "Cinepak",
+        b"IV31" | b"IV32" => "Indeo 3",
+        b"IV41" => "Indeo 4",
+        b"IV50" => "Indeo 5",
+        b"MSVC" | b"CRAM" => "Microsoft Video 1",
+        b"HFYU" | b"FFVH" => "HuffYUV",
+        b"FFV1" => "FFV1",
+        b"LAGS" => "Lagarith",
+        [b'U', b'L' | b'Q', ..] => "Ut Video",
+        [b'M', b'8' | b'0' | b'2', b'R' | b'Y' | b'G', _] | b"MAGY" => "MagicYUV",
+        b"FPS1" => "Fraps",
+        b"TSCC" | b"TSC2" => "TechSmith Screen Capture",
+        b"HAP1" | b"HAP5" | b"HAPY" | b"HAPM" | b"HAPA" => "Hap",
+        b"DXD3" => "DXV",
+        b"CUVC" => "Canopus HQ",
+        b"CHQX" => "Canopus HQX",
+        b"CLLC" => "Canopus Lossless",
+        b"THEO" => "Theora",
+        b"RAW " | b"2VUY" | b"V210" | b"V410" | b"R210" | b"R10K" | b"YUY2" | b"UYVY" | b"YUV2" | b"YV12" | b"I420" | b"NV12" | b"B48R" | b"B64A"
+        | [0, 0, 0, 0] | [3, 0, 0, 0] => "Uncompressed",
+        // an encrypted track says only that it is one
+        b"ENCV" | b"DRMI" => return None,
+        _ => return letters(code),
+    };
+    Some(known.into())
+}
+
+/// A sound codec from its four letters in an MP4 or MOV file.
+fn sound_name(code: [u8; 4]) -> Option<Name> {
+    let known = match &code {
+        b"mp4a" | b"aac " => "AAC",
+        b"alac" => "ALAC",
+        b"ac-3" => "AC-3",
+        b"ec-3" => "E-AC-3",
+        b"ac-4" => "AC-4",
+        b"Opus" => "Opus",
+        b"fLaC" => "FLAC",
+        b".mp3" => "MP3",
+        b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => "DTS",
+        b"mlpa" => "TrueHD",
+        b"samr" | b"sawb" => "AMR",
+        b"twos" | b"sowt" | b"lpcm" | b"ipcm" | b"fpcm" | b"in24" | b"in32" | b"fl32" | b"fl64" | b"raw " | b"NONE" => "PCM",
+        b"alaw" | b"ulaw" => "G.711",
+        b"ima4" => "ADPCM",
+        b"enca" | b"drms" => return None,
+        _ => return letters(code),
+    };
+    Some(known.into())
+}
+
+/// The four letters themselves, for a codec with no name here.
+fn letters(code: [u8; 4]) -> Option<Name> {
+    let text = std::str::from_utf8(&code).ok()?.trim_end_matches([' ', '\0']);
+    (text.len() >= 3 && text.bytes().all(|b| b.is_ascii_graphic())).then(|| text.to_string().into())
+}
+
+/// A sound codec from the number AVI, WMA and Matroska's Windows tracks carry.
+fn wave_name(tag: u16) -> Option<Name> {
+    Some(
+        match tag {
+            0x0001 | 0x0003 | 0xFFFE => "PCM",
+            0x0002 | 0x0011 => "ADPCM",
+            0x0006 | 0x0007 => "G.711",
+            0x000A => "WMA Voice",
+            0x0050 => "MP2",
+            0x0055 => "MP3",
+            0x00FF | 0x1600 | 0x1610 => "AAC",
+            0x0160 | 0x0161 => "WMA",
+            0x0162 => "WMA Pro",
+            0x0163 => "WMA Lossless",
+            0x2000 => "AC-3",
+            0x2001 => "DTS",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+// ---------------------------------------------------------------- raw photos
+
+/// Who makes the cameras that write this ending. Empty: several makers or other programs do too, and only the file can tell.
+fn raw_brand(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "cr2" | "cr3" | "crw" => "Canon",
+        "nef" | "nrw" => "Nikon",
+        "arw" | "arq" | "srf" | "sr2" => "Sony",
+        "raf" => "Fujifilm",
+        "rw2" => "Panasonic",
+        "rwl" => "Leica",
+        "pef" => "Pentax",
+        "3fr" | "fff" => "Hasselblad",
+        "iiq" | "cap" | "eip" => "Phase One",
+        "srw" => "Samsung",
+        "dcr" | "kdc" | "k25" => "Kodak",
+        "erf" => "Epson",
+        "mef" => "Mamiya",
+        "mos" => "Leaf",
+        "mrw" | "mdc" => "Minolta",
+        "pxn" => "Logitech",
+        "x3f" => "Sigma",
+        "gpr" => "GoPro",
+        "dng" | "cdng" | "raw" | "orf" | "ptx" | "dcs" | "drf" | "tif" => "",
+        _ => return None,
+    })
+}
+
+fn raw_photo<R: Read + Seek>(r: &mut R, len: u64, ext: &str, brand: &str) -> Option<String> {
+    let mut head = [0u8; 12];
+    read_at(r, 0, &mut head)?;
+    // most are TIFF inside, some with a mark of the maker's own in place of TIFF's 42
+    let tiff = matches!(head, [b'I', b'I', 0x2A | 0x55, 0, ..] | [b'M', b'M', 0, 0x2A, ..] | [b'I', b'I', b'R', b'O' | b'S', ..] | [b'M', b'M', b'O', b'R', ..]);
+    let known = match ext {
+        "crw" => tiff || head[6..].starts_with(b"HEAPCC"),
+        "cr3" => &head[4..] == b"ftypcrx ",
+        "raf" => head.starts_with(b"FUJIFILM"),
+        "x3f" => head.starts_with(b"FOVb"),
+        "mrw" => head.starts_with(b"\0MR"),
+        "pxn" => head.starts_with(b"PXN\0"),
+        "eip" => head.starts_with(b"PK\x03\x04"),
+        "cap" => tiff || head.starts_with(b"IIIITwaR") || head.starts_with(b"MMMMRawT"),
+        // the Minolta RD-175 writes the sensor's bytes and nothing else, always as many
+        "mdc" => len == 1_138_688,
+        _ => tiff,
+    };
+    known.then_some(())?;
+    let brand = match ext {
+        "cdng" => return Some("CinemaDNG".into()),
+        "dng" => return Some(if tiff_find(r, |tag| matches!(tag, 51043 | 51044)).is_some() { "CinemaDNG" } else { "Digital Negative" }.into()),
+        // an ordinary picture, but for the first digital EOS-1 bodies, which put a mark of their own after the header
+        "tif" => (head[8..] == [0xBA, 0xB0, 0xAC, 0xBB]).then_some("Canon")?,
+        _ if brand.is_empty() => tiff_maker(r)?,
+        _ => brand,
+    };
+    Some(format!("{brand} RAW"))
+}
+
+/// The brand in a TIFF file's Make tag.
+fn tiff_maker<R: Read + Seek>(r: &mut R) -> Option<&'static str> {
+    let (at, len) = tiff_find(r, |tag| tag == 271)?;
+    let make = String::from_utf8_lossy(&bytes_at(r, at, at + len)?).to_ascii_lowercase();
+    [
+        ("om digital", "OM System"), ("olympus", "Olympus"), ("panasonic", "Panasonic"), ("leica", "Leica"), ("pentax", "Pentax"), ("ricoh", "Pentax"),
+        ("phase one", "Phase One"), ("kodak", "Kodak"), ("canon", "Canon"), ("nikon", "Nikon"), ("sony", "Sony"),
+    ]
+    .into_iter()
+    .find_map(|(word, brand)| make.contains(word).then_some(brand))
+}
+
+/// Where the value of the first tag that is `wanted` lies and how many values it has, in the first directory or one inside it.
+fn tiff_find<R: Read + Seek>(r: &mut R, wanted: fn(u16) -> bool) -> Option<(u64, u64)> {
+    let mut head = [0u8; 8];
+    read_at(r, 0, &mut head)?;
+    let big = head[0] == b'M';
+    let n16 = |b: &[u8]| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) };
+    let n32 = |b: &[u8]| u64::from(if big { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) });
+    let mut dirs = vec![n32(&head[4..])];
+    let mut next = 0;
+    while let Some(&dir) = dirs.get(next).filter(|_| next < 8) {
+        next += 1;
+        let Some(count) = bytes_at(r, dir, dir + 2).map(|b| u64::from(n16(&b))) else { continue };
+        for i in 0..count.min(512) {
+            let at = dir + 2 + i * 12;
+            let Some(e) = bytes_at(r, at, at + 12) else { break };
+            let (tag, values, value) = (n16(&e), n32(&e[4..]), n32(&e[8..]));
+            if wanted(tag) {
+                return Some((if values > 4 { value } else { at + 8 }, values));
+            }
+            // the directories inside this one: one offset is here, more are in a list elsewhere
+            if tag == 330 && values == 1 {
+                dirs.push(value);
+            } else if tag == 330 && let Some(list) = bytes_at(r, value, value + values.min(8) * 4) {
+                dirs.extend(list.chunks_exact(4).map(n32));
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- MP4 / MOV
+
+fn iso<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()> {
+    let (mut pos, end) = find_iso_box(r, 0, len, b"moov")?;
+    for _ in 0..256 {
+        let Some((kind, payload, box_end)) = read_iso_box(r, pos, end) else { break };
+        // (a track that cannot be read does not hide the ones after it)
+        if &kind == b"trak" {
+            let _ = iso_track(r, payload, box_end, found);
+        }
+        pos = box_end;
+    }
+    Some(())
+}
+
+fn iso_track<R: Read + Seek>(r: &mut R, start: u64, end: u64, found: &mut Found) -> Option<()> {
+    let (mdia, mdia_end) = find_iso_box(r, start, end, b"mdia")?;
+    let (hdlr, hdlr_end) = find_iso_box(r, mdia, mdia_end, b"hdlr")?;
+    let handler = four(&bytes_at(r, hdlr, hdlr_end)?, 8)?;
+    let (minf, minf_end) = find_iso_box(r, mdia, mdia_end, b"minf")?;
+    let (stbl, stbl_end) = find_iso_box(r, minf, minf_end, b"stbl")?;
+    let (stsd, stsd_end) = find_iso_box(r, stbl, stbl_end, b"stsd")?;
+    // version and flags, the count of entries, then the first entry: its size and its four letters
+    let entry = bytes_at(r, stsd + 8, stsd_end)?;
+    let code = four(&entry, 4)?;
+    match &handler {
+        b"vide" => found.video(match &code {
+            // these letters are DVCPRO HD, or HEVC with Dolby Vision
+            b"dvh1" if find(&entry, b"hvcC").is_some() => "HEVC".into(),
+            b"mp4v" => match object_type(&entry) {
+                Some(0x60..=0x65) => "MPEG-2".into(),
+                Some(0x6A) => "MPEG-1".into(),
+                Some(0x6C) => "MJPEG".into(),
+                _ => "MPEG-4".into(),
+            },
+            _ => video_name(code)?,
+        }),
+        b"soun" => found.sound(match &code {
+            b"mp4a" => match object_type(&entry) {
+                Some(0x69 | 0x6B) => "MP3".into(),
+                Some(0xA5) => "AC-3".into(),
+                Some(0xA6) => "E-AC-3".into(),
+                Some(0xA9) => "DTS".into(),
+                _ => "AAC".into(),
+            },
+            _ => sound_name(code)?,
+        }),
+        _ => {}
+    }
+    Some(())
+}
+
+/// The object type of an `esds` box: the number that says what an `mp4a` or `mp4v` track really holds.
+fn object_type(entry: &[u8]) -> Option<u8> {
+    let mut p = find(entry, b"esds")? + 8;
+    // a descriptor is a tag and a length of up to four bytes, each with its high bit set but the last
+    let mut open = |tag: u8, skip: usize| {
+        (*entry.get(p)? == tag).then_some(())?;
+        p += 1;
+        for _ in 0..4 {
+            p += 1;
+            if entry.get(p - 1)? & 0x80 == 0 {
+                break;
+            }
+        }
+        let at = p;
+        p += skip;
+        Some(at)
+    };
+    let es = open(3, 3)?;
+    // (its optional fields are not written in files; a flag for one means this is not read)
+    (entry.get(es + 2)? & 0xE0 == 0).then_some(())?;
+    let config = open(4, 0)?;
+    entry.get(config).copied()
+}
+
+// ---------------------------------------------------------------- Matroska / WebM
+
+fn matroska<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()> {
+    const SEGMENT: u32 = 0x1853_8067;
+    const CLUSTER: u32 = 0x1F43_B675;
+    const TRACKS: u32 = 0x1654_AE6B;
+    let (_, _, mut pos) = ebml_elem_at(r, 0, len)?;
+    // (the Segment of a recording cut off, or of a live one, has no length: everything after its start is in it)
+    loop {
+        r.seek(SeekFrom::Start(pos)).ok()?;
+        let (id, id_len) = read_ebml_id(r)?;
+        let (size, size_len) = read_ebml_size(r)?;
+        pos = pos.checked_add(id_len + size_len)?;
+        if id == SEGMENT {
+            break;
+        }
+        pos = pos.checked_add(size?)?;
+    }
+    for _ in 0..64 {
+        let (id, data, end) = ebml_elem_at(r, pos, len)?;
+        match id {
+            TRACKS => {
+                let mut at = data;
+                for _ in 0..64 {
+                    let Some((id, data, track_end)) = ebml_elem_at(r, at, end) else { break };
+                    if id == 0xAE {
+                        let _ = matroska_track(r, data, track_end, found);
+                    }
+                    at = track_end;
+                }
+                return Some(());
+            }
+            CLUSTER => return None,
+            _ => pos = end,
+        }
+    }
+    None
+}
+
+fn matroska_track<R: Read + Seek>(r: &mut R, start: u64, end: u64, found: &mut Found) -> Option<()> {
+    let (mut id, mut private, mut pos) = (String::new(), Vec::new(), start);
+    for _ in 0..128 {
+        let Some((elem, data, elem_end)) = ebml_elem_at(r, pos, end) else { break };
+        match elem {
+            0x86 => id = String::from_utf8(bytes_at(r, data, elem_end)?).ok()?.trim_end_matches('\0').to_string(),
+            0x63A2 => private = bytes_at(r, data, elem_end)?,
+            _ => {}
+        }
+        pos = elem_end;
+    }
+    if id.starts_with("V_") {
+        found.video(match &*id {
+            "V_MS/VFW/FOURCC" => video_name(four(&private, 16)?)?,
+            "V_QUICKTIME" => video_name(four(&private, 4)?)?,
+            "V_PRORES" => four(&private, 0).and_then(video_name).unwrap_or("ProRes".into()),
+            "V_MPEG4/ISO/AVC" => "H.264".into(),
+            "V_MPEGH/ISO/HEVC" => "HEVC".into(),
+            "V_MPEGI/ISO/VVC" => "VVC".into(),
+            "V_MJPEG" => "MJPEG".into(),
+            "V_MPEG1" => "MPEG-1".into(),
+            "V_MPEG2" => "MPEG-2".into(),
+            "V_THEORA" => "Theora".into(),
+            "V_DIRAC" => "Dirac".into(),
+            "V_UNCOMPRESSED" => "Uncompressed".into(),
+            _ if id.starts_with("V_MPEG4/ISO") => "MPEG-4".into(),
+            _ if id.starts_with("V_MPEG4/MS") => "MS MPEG-4".into(),
+            _ if id.starts_with("V_REAL") => "RealVideo".into(),
+            // V_AV1, V_VP8, V_VP9, V_FFV1 and the like are their own names
+            _ => id[2..].to_string().into(),
+        });
+    } else if id.starts_with("A_") {
+        found.sound(match &*id {
+            "A_MS/ACM" => wave_name(le16(&private, 0)?)?,
+            "A_MPEG/L3" => "MP3".into(),
+            "A_MPEG/L2" => "MP2".into(),
+            "A_OPUS" => "Opus".into(),
+            "A_VORBIS" => "Vorbis".into(),
+            "A_AC3" => "AC-3".into(),
+            "A_EAC3" => "E-AC-3".into(),
+            "A_TRUEHD" => "TrueHD".into(),
+            _ if id.starts_with("A_AAC") => "AAC".into(),
+            _ if id.starts_with("A_PCM") => "PCM".into(),
+            _ if id.starts_with("A_DTS") => "DTS".into(),
+            // A_FLAC, A_ALAC, A_TTA1 and the like
+            _ => id[2..].to_string().into(),
+        });
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- AVI, WMV / WMA, FLV, Ogg
+
+fn avi(b: &[u8], found: &mut Found) {
+    let (mut pos, mut kind) = (12, *b"    ");
+    let mut handler = [0; 4];
+    while let (Some(id), Some(size)) = (four(b, pos), le32(b, pos + 4)) {
+        let data = pos + 8;
+        match &id {
+            b"LIST" if four(b, data) == Some(*b"movi") => break,
+            // the lists lie inside one another: into each
+            b"LIST" => {
+                pos = data + 4;
+                continue;
+            }
+            b"strh" => {
+                kind = four(b, data).unwrap_or_default();
+                handler = four(b, data + 4).unwrap_or_default();
+            }
+            b"strf" if &kind == b"vids" => {
+                // (some writers leave the picture format's letters empty and name the codec in the stream's header only)
+                let code = four(b, data + 16).filter(|c| *c != [0; 4]).unwrap_or(handler);
+                if let Some(n) = video_name(if &code == b"DIB " { [0; 4] } else { code }) {
+                    found.video(n);
+                }
+            }
+            b"strf" if &kind == b"auds" => {
+                if let Some(n) = le16(b, data).and_then(wave_name) {
+                    found.sound(n);
+                }
+            }
+            // a DV file of one stream holds picture and sound together
+            b"strf" if &kind == b"iavs" => found.video("DV".into()),
+            _ => {}
+        }
+        pos = data.saturating_add(size as usize).saturating_add(size as usize & 1);
+    }
+}
+
+const ASF_HEADER: [u8; 16] = [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C];
+const ASF_STREAM: [u8; 16] = [0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65];
+const ASF_VIDEO: [u8; 16] = [0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B];
+const ASF_SOUND: [u8; 16] = [0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B];
+
+fn asf<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()> {
+    let size = |b: &[u8]| Some(u64::from_le_bytes(b.get(16..24)?.try_into().ok()?));
+    let end = size(&bytes_at(r, 0, 24)?)?.min(len);
+    let mut pos = 30;
+    for _ in 0..256 {
+        if pos + 24 > end {
+            break;
+        }
+        let object = bytes_at(r, pos, end.min(pos + ENTRY_MAX))?;
+        // the stream's kind and its error correction (16 bytes each), 22 bytes of times and lengths, then its format
+        if object.starts_with(&ASF_STREAM) {
+            let (kind, format) = (object.get(24..40)?, object.get(78..)?);
+            if kind == ASF_VIDEO {
+                // the picture's size and a length (11 bytes), then the format AVI has
+                if let Some(n) = four(format, 27).and_then(video_name) {
+                    found.video(n);
+                }
+            } else if kind == ASF_SOUND && let Some(n) = le16(format, 0).and_then(wave_name) {
+                found.sound(n);
+            }
+        }
+        pos = pos.checked_add(size(&object)?.max(24))?;
+    }
+    Some(())
+}
+
+fn flv<R: Read + Seek>(r: &mut R, len: u64) -> Option<Name> {
+    let mut pos = 13;
+    for _ in 0..256 {
+        let tag = bytes_at(r, pos, len.min(pos + 16))?;
+        let size = u64::from(u32::from_be_bytes([0, *tag.get(1)?, *tag.get(2)?, *tag.get(3)?]));
+        if tag[0] & 0x1F == 9 {
+            let first = *tag.get(11)?;
+            if first & 0x80 != 0 {
+                return video_name(four(&tag, 12)?);
+            }
+            return Some(
+                match first & 0x0F {
+                    2 => "Sorenson Spark",
+                    3 | 6 => "Screen Video",
+                    4 | 5 => "VP6",
+                    7 => "H.264",
+                    12 => "HEVC",
+                    13 => "AV1",
+                    _ => return None,
+                }
+                .into(),
+            );
+        }
+        pos += size + 15;
+    }
+    None
+}
+
+fn ogg(b: &[u8], found: &mut Found) {
+    if find(b, b"\x80theora").is_some() {
+        found.video("Theora".into());
+    }
+    for (mark, name) in [(&b"\x01vorbis"[..], "Vorbis"), (b"OpusHead", "Opus"), (b"\x7fFLAC", "FLAC"), (b"Speex   ", "Speex")] {
+        if find(b, mark).is_some() {
+            found.sound(name.into());
+        }
+    }
+}
+
+/// RealMedia describes each stream in front of the data: "VIDO" and the codec's version for the picture.
+fn real_media(b: &[u8], found: &mut Found) -> Option<()> {
+    let b = &b[..find(b, b"DATA").unwrap_or(b.len())];
+    if let Some(at) = find(b, b"VIDORV") {
+        found.video(match b.get(at + 6..at + 8)? {
+            b"10" | b"13" => "RealVideo 1".into(),
+            b"20" => "RealVideo G2".into(),
+            b"30" => "RealVideo 8".into(),
+            b"40" => "RealVideo 9/10".into(),
+            _ => "RealVideo".into(),
+        });
+    } else if find(b, b".ra\xfd").is_some() {
+        let aac = find(b, b"raac").or(find(b, b"racp")).is_some();
+        found.sound(if aac { "AAC" } else if find(b, b"cook").is_some() { "Cook" } else { "RealAudio" }.into());
+    }
+    Some(())
+}
+
+/// Nullsoft's streaming video: the first frame names the picture's codec and the sound's.
+fn nsv(b: &[u8], found: &mut Found) -> Option<()> {
+    let at = find(b, b"NSVs")? + 4;
+    let known = |at| four(b, at).filter(|c| c != b"NONE");
+    if let Some(n) = known(at).and_then(video_name) {
+        found.video(n);
+    }
+    if let Some(n) = known(at + 4).and_then(letters) {
+        found.sound(n);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- MPEG streams, DV, MXF
+
+/// MPEG-2 follows its sequence header with an extension, MPEG-1 has none. (The header has room for two tables of 64 bytes.)
+fn mpeg_video(b: &[u8]) -> Option<&'static str> {
+    let at = find(b, &[0, 0, 1, 0xB3])? + 4;
+    let header = &b[at..b.len().min(at + 256)];
+    let next = find(header, &[0, 0, 1])?;
+    Some(if header.get(next + 3) == Some(&0xB5) { "MPEG-2" } else { "MPEG-1" })
+}
+
+/// A stream without a box, or one that lost its start: told by the headers the codec repeats in it. MPEG-4 comes first, as it uses
+/// MPEG-2's sequence code for something else; H.264 and HEVC cannot hold that code.
+fn raw_stream(b: &[u8]) -> Option<&'static str> {
+    if b.windows(8).any(|w| matches!(w, [0, 0, 1, 0..=0x1F, 0, 0, 1, 0x20..=0x2F])) {
+        return Some("MPEG-4");
+    }
+    let then = |first: fn(&[u8]) -> bool, second: fn(&[u8]) -> bool| {
+        let mut units = b.windows(5).filter(|w| w[..3] == [0, 0, 1]).map(|w| &w[3..]);
+        units.any(first) && units.any(second)
+    };
+    mpeg_video(b)
+        // the picture parameters follow the sequence parameters, whose second byte is one of the known profiles
+        .or_else(|| then(|u| matches!(u, [0x27 | 0x47 | 0x67, 66 | 77 | 88 | 100 | 110 | 122 | 244]), |u| matches!(u[0], 0x28 | 0x48 | 0x68)).then_some("H.264"))
+        .or_else(|| then(|u| u == [0x40, 1], |u| u == [0x42, 1]).then_some("HEVC"))
+}
+
+/// Two MPEG layer 2 sound frames of one kind in a row, the first of them near the start: one header alone is too few bits to go by.
+fn is_mp2(b: &[u8]) -> bool {
+    const RATES: [[usize; 14]; 2] =
+        [[8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160], [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384]];
+    let twice = |at: usize| {
+        let h = four(b, at).filter(|h| h[0] == 0xFF && h[1] & 0xF6 == 0xF4)?;
+        let mpeg1 = usize::from(h[1] >> 3 & 1);
+        let rate = RATES[mpeg1].get(usize::from(h[2] >> 4).checked_sub(1)?)?;
+        let hertz = [22050, 24000, 16000].get(usize::from(h[2] >> 2 & 3))? << mpeg1;
+        let next = four(b, at + 144_000 * rate / hertz + usize::from(h[2] >> 1 & 1))?;
+        Some(next[..2] == h[..2] && next[2] & 0xFC == h[2] & 0xFC)
+    };
+    (0..2048).any(|at| twice(at) == Some(true))
+}
+
+/// DV has no box: a frame is blocks of 80 bytes, a header and then two of subcode. The header can be blank, as at a tape's start.
+fn dv(b: &[u8]) -> Option<&'static str> {
+    let at = b.windows(83).position(|w| w[..3] == [0x3F, 7, 0] && w[80..] == [0x3F, 7, 1])?;
+    // the kind of signal, in the picture's source pack
+    Some(match b.get(at + 371).map(|kind| kind & 0x1F) {
+        Some(4) => "DVCPRO",
+        Some(0x14 | 0x15 | 0x18) => "DVCPRO HD",
+        _ => "DV",
+    })
+}
+
+/// The first video stream of the program table of a transport stream (TS, and M2TS with 4 more bytes before each packet).
+fn transport_stream(b: &[u8]) -> Option<Name> {
+    // (a recording can begin in the middle of a packet)
+    let (first, step) = [188, 192].into_iter().flat_map(|step| (0..step).map(move |first| (first, step)))
+        .find(|(first, step)| (0..4).all(|i| b.get(first + i * step) == Some(&0x47)))?;
+    let mut table = None;
+    let mut section: Vec<u8> = Vec::new();
+    for packet in b.get(first..)?.chunks(step).filter_map(|c| c.get(..188)) {
+        if packet[0] != 0x47 {
+            continue;
+        }
+        let pid = u16::from_be_bytes([packet[1] & 0x1F, packet[2]]);
+        if packet[3] & 0x10 == 0 || (pid != 0 && Some(pid) != table) {
+            continue;
+        }
+        let from = if packet[3] & 0x20 != 0 { 5 + packet[4] as usize } else { 4 };
+        let Some(mut data) = packet.get(from..) else { continue };
+        let begins = packet[1] & 0x40 != 0;
+        if begins {
+            let Some(rest) = data.first().and_then(|skip| data.get(1 + *skip as usize..)) else { continue };
+            data = rest;
+        }
+        if pid == 0 {
+            // the programs, 4 bytes each: number 0 is the network's own table
+            if begins && table.is_none() {
+                table = data.get(8..)?.chunks_exact(4).find(|p| p[..2] != [0, 0]).map(|p| u16::from_be_bytes([p[2] & 0x1F, p[3]]));
+            }
+            continue;
+        }
+        if begins {
+            section.clear();
+        } else if section.is_empty() {
+            continue;
+        }
+        section.extend_from_slice(data);
+        let len12 = |at: usize| Some((usize::from(section.get(at)? & 0x0F) << 8) | usize::from(*section.get(at + 1)?));
+        let Some(end) = len12(1).map(|l| l + 3).filter(|end| section.len() >= *end) else { continue };
+        let mut at = 12 + len12(10)?;
+        while at + 5 <= end.saturating_sub(4) {
+            let name = match section[at] {
+                0x01 => "MPEG-1",
+                0x02 => "MPEG-2",
+                0x10 => "MPEG-4",
+                0x1B => "H.264",
+                0x21 => "JPEG 2000",
+                0x24 => "HEVC",
+                0x33 => "VVC",
+                0xEA => "VC-1",
+                _ => "",
+            };
+            if !name.is_empty() {
+                return Some(name.into());
+            }
+            at += 5 + len12(at + 3)?;
+        }
+        return None;
+    }
+    None
+}
+
+/// The coding label of the picture's descriptor, or else the kind of essence the file says it wraps.
+fn mxf(b: &[u8]) -> Option<Name> {
+    // the property "picture essence coding" (32 01), 16 bytes long, and the start of every label
+    if let Some(at) = find(b, &[0x32, 0x01, 0x00, 0x10, 0x06, 0x0E, 0x2B, 0x34])
+        && let Some(label) = b.get(at + 4..at + 20)
+    {
+        // Sony's cameras (VENICE, BURANO) use labels of Sony's own. The last byte is the quality; a newer one is X-OCN all the same
+        match label[8..15] {
+            [0x0E, 0x06, 4, 1, 2, 6, 5] => return Some("X-OCN ST".into()),
+            [0x0E, 0x06, 4, 1, 2, 6, 6] => return Some("X-OCN LT".into()),
+            [0x0E, 0x06, 4, 1, 2, 6, 7] => return Some("X-OCN XT".into()),
+            [0x0E, 0x06, 4, 1, 2, 6, _] => return Some("X-OCN".into()),
+            [0x0E, 0x06, 4, 1, 2, 4, 2] => return Some("Sony RAW SQ".into()),
+            [4, 1, 2, 1, 2, 1, 1] => return Some("ARRIRAW".into()),
+            [4, 1, 2, 1, 2, 1, 2] => return Some("ARRIRAW HDE".into()),
+            // Canon's XF-HEVC
+            [0x0E, 0x15, 0, 4, 2, 0x10, 0] => return Some("HEVC".into()),
+            _ => {}
+        }
+        let name = if label[8..11] != [4, 1, 2] { "" } else { match (label[11], label[12], label[13]) {
+            (1, ..) => "Uncompressed",
+            (2, 1, 0x31 | 0x32) => "H.264",
+            (2, 1, 0x33..=0x3F) => "HEVC",
+            (2, 1, 0x10..=0x1F) => "MPEG-1",
+            (2, 1, 0x20..=0x2F) => "MPEG-4",
+            (2, 1, _) => "MPEG-2",
+            (2, 2, _) => "DV",
+            (2, 3, 6) => match label[14] {
+                1 => "ProRes 422 Proxy",
+                2 => "ProRes 422 LT",
+                3 => "ProRes 422",
+                4 => "ProRes 422 HQ",
+                5 => "ProRes 4444",
+                6 => "ProRes 4444 XQ",
+                _ => "ProRes",
+            },
+            (2, 3, _) => "JPEG 2000",
+            (2, 0x71, 0x24..=0x28) => "DNxHR",
+            (2, 0x71, _) => "DNxHD",
+            _ => "",
+        } };
+        if !name.is_empty() {
+            return Some(name.into());
+        }
+    }
+    // Sony's own wrapping
+    if find(b, &[0x0E, 0x06, 0x0D, 0x03, 0x02, 0x02]).is_some() {
+        return Some("X-OCN".into());
+    }
+    const WRAPPED: [u8; 5] = [0x0D, 0x01, 0x03, 0x01, 0x02];
+    b.windows(6).filter(|w| w[..5] == WRAPPED).find_map(|w| {
+        Some(
+            match w[5] {
+                0x01 | 0x04 => "MPEG-2",
+                0x02 => "DV",
+                0x05 => "Uncompressed",
+                0x0C => "JPEG 2000",
+                0x10 => "H.264",
+                0x11 => "DNxHD",
+                0x1C => "ProRes",
+                _ => return None,
+            }
+            .into(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, format_name_of, raw_brand, raw_photo};
+
+    fn name(bytes: &[u8]) -> Option<String> {
+        format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, false)
+    }
+
+    fn sound_file(bytes: &[u8]) -> Option<String> {
+        format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, true)
+    }
+
+    fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [&((8 + payload.len()) as u32).to_be_bytes()[..], kind, payload].concat()
+    }
+
+    fn track(handler: &[u8; 4], code: &[u8; 4], extra: &[u8]) -> Vec<u8> {
+        let entry = iso_box(code, &[&[0u8; 28][..], extra].concat());
+        let stsd = iso_box(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1][..], &entry].concat());
+        let minf = iso_box(b"minf", &iso_box(b"stbl", &stsd));
+        let hdlr = iso_box(b"hdlr", &[&[0u8; 8][..], handler, &[0; 12]].concat());
+        iso_box(b"trak", &iso_box(b"mdia", &[hdlr, minf].concat()))
+    }
+
+    fn mp4(tracks: &[Vec<u8>]) -> Vec<u8> {
+        [iso_box(b"ftyp", b"isom\0\0\0\0"), iso_box(b"mdat", &[0; 64]), iso_box(b"moov", &tracks.concat())].concat()
+    }
+
+    fn esds(object_type: u8) -> Vec<u8> {
+        iso_box(b"esds", &[0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 0x22, 0, 1, 0, 4, 0x80, 0x80, 0x80, 0x14, object_type, 0x15])
+    }
+
+    fn ebml(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        [id, &(0x1000_0000 | payload.len() as u32).to_be_bytes(), payload].concat()
+    }
+
+    fn mkv(codec: &str, private: &[u8]) -> Vec<u8> {
+        let track = ebml(&[0xAE], &[ebml(&[0x86], codec.as_bytes()), ebml(&[0x63, 0xA2], private)].concat());
+        // the Segment of a live recording has no length
+        [ebml(&[0x1A, 0x45, 0xDF, 0xA3], &[0; 12]), vec![0x18, 0x53, 0x80, 0x67, 0xFF], ebml(&[0x16, 0x54, 0xAE, 0x6B], &track)].concat()
+    }
+
+    #[test]
+    fn mp4_and_mov_files_name_the_codec_of_their_video_track() {
+        for (code, want) in [
+            (b"avc1", "H.264"), (b"hvc1", "HEVC"), (b"av01", "AV1"), (b"vp09", "VP9"), (b"apch", "ProRes 422 HQ"), (b"ap4h", "ProRes 4444"),
+            (b"AVdh", "DNxHR"), (b"jpeg", "MJPEG"), (b"xdvc", "MPEG-2"), (b"dvh1", "DVCPRO HD"), (b"nr3d", "R3D NE"), (b"zzz9", "zzz9"),
+        ] {
+            let file = mp4(&[track(b"soun", b"mp4a", &esds(0x40)), track(b"vide", code, &[])]);
+            assert_eq!(name(&file).as_deref(), Some(want));
+        }
+        assert_eq!(name(&mp4(&[track(b"vide", b"dvh1", &iso_box(b"hvcC", &[1]))])).as_deref(), Some("HEVC"), "Dolby Vision, not DVCPRO HD");
+        assert_eq!(name(&mp4(&[track(b"vide", b"mp4v", &esds(0x61))])).as_deref(), Some("MPEG-2"));
+        assert_eq!(name(&mp4(&[track(b"vide", b"encv", &[])])), None, "an encrypted track does not say what it is");
+    }
+
+    #[test]
+    fn a_sound_file_names_its_sound_and_not_its_chapter_pictures() {
+        assert_eq!(sound_file(&mp4(&[track(b"vide", b"jpeg", &[]), track(b"soun", b"alac", &[])])).as_deref(), Some("ALAC"));
+        assert_eq!(sound_file(&mp4(&[track(b"soun", b"mp4a", &esds(0x40))])).as_deref(), Some("AAC"));
+        assert_eq!(sound_file(&mp4(&[track(b"soun", b"mp4a", &esds(0x6B))])).as_deref(), Some("MP3"));
+        // chapter pictures in front of the film do not become its format either
+        assert_eq!(name(&mp4(&[track(b"vide", b"jpeg", &[]), track(b"vide", b"avc1", &[])])).as_deref(), Some("H.264"));
+    }
+
+    #[test]
+    fn matroska_files_name_their_codec() {
+        let vfw = [&[0u8; 16][..], b"XVID", &[0; 20]].concat();
+        for (codec, private, want) in [
+            ("V_MPEGH/ISO/HEVC", &[][..], "HEVC"), ("V_AV1", &[], "AV1"), ("V_PRORES", b"apcn", "ProRes 422"), ("V_MS/VFW/FOURCC", &vfw, "Xvid"),
+            ("A_FLAC", &[], "FLAC"),
+        ] {
+            assert_eq!(name(&mkv(codec, private)).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn avi_and_wmv_files_name_their_codec() {
+        let chunk = |id: &[u8; 4], data: &[u8]| [&id[..], &(data.len() as u32).to_le_bytes(), data].concat();
+        let format = |code: &[u8; 4]| [&[0u8; 16][..], code, &[0; 20]].concat();
+        let avi = |handler: &[u8; 4], code: &[u8; 4]| {
+            let strl = [&b"strl"[..], &chunk(b"strh", &[&b"vids"[..], handler, &[0; 48]].concat()), &chunk(b"strf", &format(code))].concat();
+            [&b"RIFF\0\0\0\0AVI "[..], &chunk(b"LIST", &[&b"hdrl"[..], &chunk(b"LIST", &strl)].concat())].concat()
+        };
+        assert_eq!(name(&avi(b"xvid", b"XVID")).as_deref(), Some("Xvid"));
+        assert_eq!(name(&avi(b"mjpg", &[0; 4])).as_deref(), Some("MJPEG"));
+        assert_eq!(name(&avi(b"DIB ", &[0; 4])).as_deref(), Some("Uncompressed"));
+
+        let object = |id: &[u8; 16], data: &[u8]| [&id[..], &(24 + data.len() as u64).to_le_bytes(), data].concat();
+        let stream = |kind: &[u8; 16], format: &[u8]| object(&ASF_STREAM, &[&kind[..], &[0; 38], format].concat());
+        let asf = |streams: &[Vec<u8>]| object(&ASF_HEADER, &[&[0u8; 6][..], &streams.concat()].concat());
+        let sound = stream(&ASF_SOUND, &[0x62, 0x01, 2, 0]);
+        let video = stream(&ASF_VIDEO, &[&[0u8; 11][..], &format(b"WMV3")].concat());
+        assert_eq!(name(&asf(&[sound.clone(), video])).as_deref(), Some("WMV 9"));
+        assert_eq!(sound_file(&asf(&[sound])).as_deref(), Some("WMA Pro"));
+    }
+
+    #[test]
+    fn mpeg_streams_name_their_codec() {
+        let packet = |pid: u8, section: &[u8]| {
+            let mut p = vec![0xFF; 188];
+            p[..5].copy_from_slice(&[0x47, 0x40, pid, 0x10, 0]);
+            p[5..5 + section.len()].copy_from_slice(section);
+            p
+        };
+        // a program table (PAT) that points at PID 32, whose table (PMT) lists AAC sound and HEVC video
+        let pat = packet(0, &[0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE0, 32, 0, 0, 0, 0]);
+        let pmt = packet(32, &[2, 0xB0, 23, 0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, 0x0F, 0xE1, 1, 0xF0, 0, 0x24, 0xE1, 0, 0xF0, 0, 0, 0, 0, 0]);
+        let other = packet(99, &[]);
+        assert_eq!(name(&[pat.clone(), other.clone(), pmt.clone(), other.clone()].concat()).as_deref(), Some("HEVC"));
+        // a recording that begins inside a packet, and one with a damaged packet in it
+        let four = [other.clone(), other.clone(), other.clone(), other.clone()].concat();
+        assert_eq!(name(&[&four[100..], &four, &pat, &pmt].concat()).as_deref(), Some("HEVC"));
+        assert_eq!(name(&[&four[..], &[0; 188], &pat, &pmt].concat()).as_deref(), Some("HEVC"));
+
+        assert_eq!(name(&[0, 0, 1, 0xB3, 20, 0, 240, 0x13, 1, 1, 1, 0, 0, 1, 0xB5, 0x14, 0, 0]).as_deref(), Some("MPEG-2"));
+        assert_eq!(name(&[0, 0, 1, 0xB3, 20, 0, 240, 0x13, 1, 1, 1, 0, 0, 1, 0xB8, 0, 0, 0]).as_deref(), Some("MPEG-1"));
+    }
+
+    #[test]
+    fn mxf_files_name_their_codec() {
+        let mxf = |coding: [u8; 8]| [&[0x06, 0x0E, 0x2B, 0x34, 2, 5, 1, 1, 0x0D, 1, 2, 1, 1, 2, 4, 0, 0x32, 1, 0, 0x10, 0x06, 0x0E, 0x2B, 0x34, 4, 1, 1, 1][..], &coding, &[0; 32]].concat();
+        for (coding, want) in [
+            ([4, 1, 2, 2, 1, 0x31, 0x40, 1], "H.264"), ([4, 1, 2, 2, 3, 6, 4, 0], "ProRes 422 HQ"), ([4, 1, 2, 2, 0x71, 0x26, 0, 0], "DNxHR"),
+            ([0x0E, 6, 4, 1, 2, 6, 5, 0], "X-OCN ST"), ([0x0E, 6, 4, 1, 2, 6, 6, 1], "X-OCN LT"), ([0x0E, 6, 4, 1, 2, 6, 7, 0], "X-OCN XT"),
+            ([0x0E, 6, 4, 1, 2, 6, 9, 0], "X-OCN"), ([0x0E, 0x15, 0, 4, 2, 0x10, 0, 1], "HEVC"),
+            ([4, 1, 2, 1, 2, 1, 1, 3], "ARRIRAW"), ([4, 1, 2, 1, 2, 1, 2, 2], "ARRIRAW HDE"), ([4, 1, 2, 1, 1, 1, 1, 0], "Uncompressed"),
+        ] {
+            assert_eq!(name(&mxf(coding)).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn raw_and_cut_off_streams_name_their_codec() {
+        let mpeg2 = [0, 0, 1, 0xB3, 20, 0, 240, 0x13, 1, 1, 1, 0, 0, 1, 0xB5, 0x14, 0, 0];
+        let h264 = [0, 0, 0, 1, 0x67, 100, 0, 40, 0x80, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80];
+        let hevc = [0, 0, 0, 1, 0x40, 1, 12, 1, 0x80, 0, 0, 1, 0x42, 1, 1, 0x80];
+        let mpeg4 = [0, 0, 1, 0, 0, 0, 1, 0x20, 0, 0xC8, 0x88, 0x80, 0x0C, 0xD0, 0xB0, 0x42];
+        for (stream, want) in [(&mpeg2[..], "MPEG-2"), (&h264, "H.264"), (&hevc, "HEVC"), (&mpeg4, "MPEG-4")] {
+            assert_eq!(name(&[&[0x55; 40][..], stream].concat()).as_deref(), Some(want), "its start is gone");
+            assert_eq!(name(&[&[0, 0, 1, 0xBA][..], &[0x55; 40], stream].concat()).as_deref(), Some(want), "in a program stream");
+        }
+        // (a slice of MPEG-2 can look like the first half of H.264)
+        assert_eq!(name(&[&[0x55; 40][..], &h264[..9]].concat()), None);
+    }
+
+    #[test]
+    fn old_and_rare_files_name_their_codec() {
+        for (start, want) in [
+            (&b".RMF\0\0\0\x12\0\x01MDPR\0\0VIDORV40\x02\x40DATA"[..], "RealVideo 9/10"), (b".RMF\0\0\0\x12\0\x01MDPR.ra\xfd\0\x05genrcookDATA", "Cook"),
+            (b"NSVf\0\0\0\0\0\0\0\0NSVsVP61AAC ", "VP6"), (b"NSVsNONEMP3 \0\0\0\0", "MP3"), (b"\x84\x10\xff\xff\xff\xff\x1e\0\0\0\0\0\0\0\0\0", "RoQ"),
+            (b"RIFF\0\0\0\0AMV LIST", "AMV"), (b"\x8aMNG\r\n\x1a\n\0\0\0\x1cMHDR", "MNG"), (b"BBCD\0\0\0\0\x1c\0\0\0\0\0\0\0", "Dirac"),
+            (b"\0\x81\x76\x0d\x0aVersion:Vivo/0.90", "Vivo"),
+        ] {
+            assert_eq!(name(start).as_deref(), Some(want));
+        }
+        assert_eq!(name(&mp4(&[track(b"vide", b"CRAW", &[])])).as_deref(), Some("Cinema RAW Light"));
+
+        // layer 2 at 192 kbit/s and 48 kHz: 576 bytes a frame
+        let frame = [&[0xFF, 0xFD, 0xA4, 0][..], &[0x55; 572]].concat();
+        assert_eq!(name(&frame.repeat(2)).as_deref(), Some("MP2"));
+        assert_eq!(name(&frame.repeat(3)[300..]).as_deref(), Some("MP2"), "it begins inside a frame");
+        assert_eq!(name(&[&frame[..], &[0x55; 40]].concat()), None);
+
+        for (kind, want) in [(0, "DV"), (4, "DVCPRO"), (0x14, "DVCPRO HD")] {
+            let mut tape = vec![0; 700];
+            tape[180..183].copy_from_slice(&[0x3F, 7, 0]);
+            tape[260..263].copy_from_slice(&[0x3F, 7, 1]);
+            tape[551] = kind;
+            assert_eq!(name(&tape).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn raw_photos_name_their_maker() {
+        let photo = |ext: &str, bytes: &[u8]| raw_photo(&mut Cursor::new(bytes), bytes.len() as u64, ext, raw_brand(ext).unwrap());
+        // one directory with one tag, whose text or number follows it
+        let tiff = |mark: &[u8; 4], tag: u16, value: &[u8]| {
+            [&mark[..], &8u32.to_le_bytes(), &1u16.to_le_bytes(), &tag.to_le_bytes(), &2u16.to_le_bytes(), &(value.len() as u32).to_le_bytes(), &26u32.to_le_bytes(), &[0; 4], value].concat()
+        };
+        let plain = tiff(b"II\x2a\0", 271, b"NIKON CORPORATION\0");
+        for (ext, file, want) in [
+            ("nef", plain.clone(), "Nikon RAW"), ("cr3", b"\0\0\0\x18ftypcrx \0\0\0\x01".to_vec(), "Canon RAW"), ("raf", b"FUJIFILMCCD-RAW ".to_vec(), "Fujifilm RAW"),
+            ("rw2", tiff(b"II\x55\0", 271, b"Panasonic\0"), "Panasonic RAW"), ("dng", plain.clone(), "Digital Negative"),
+            ("raw", tiff(b"II\x55\0", 271, b"LEICA CAMERA AG\0"), "Leica RAW"), ("orf", tiff(b"IIRO", 271, b"OLYMPUS CORPORATION\0"), "Olympus RAW"),
+            ("orf", tiff(b"IIRO", 271, b"OM Digital Solutions\0"), "OM System RAW"), ("dng", tiff(b"II\x2a\0", 51044, &[0; 8]), "CinemaDNG"),
+            ("tif", b"MM\0\x2a\0\0\0\x10\xba\xb0\xac\xbb".to_vec(), "Canon RAW"),
+        ] {
+            assert_eq!(photo(ext, &file).as_deref(), Some(want), "{ext}");
+        }
+        // the ending alone is not enough: an ordinary TIFF, another program's .raw and .cap, a text file
+        for (ext, file) in [("tif", &plain[..]), ("raw", &[7; 64]), ("cap", b"\xd4\xc3\xb2\xa1\x02\0\x04\0\0\0\0\0"), ("ptx", &[3; 64]), ("nef", b"IIn this file, only text"), ("mdc", b"# rules for an editor")] {
+            assert_eq!(photo(ext, file), None, "{ext}");
+        }
+        assert_eq!(raw_brand("jpg"), None);
+    }
+
+    #[test]
+    fn other_and_broken_files_have_no_format_line() {
+        // the same endings, other files: TypeScript, a Go module, a web page behind a .gifv, a tracker module, noise
+        assert_eq!(name("export const G: Goods = { GO: 'GG' };\n".repeat(500).as_bytes()), None);
+        assert_eq!(name("G".repeat(4000).as_bytes()), None);
+        assert_eq!(name(b"module example.com/app\n\ngo 1.24\n"), None);
+        assert_eq!(name(b"<!DOCTYPE html><html><head></head></html>"), None);
+        assert_eq!(name(&[&b"a song"[..], &[0; 1074], b"M.K.", &[7; 2000]].concat()), None);
+        let mut seed = 1u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as u8 }).take(200_000).collect();
+        assert_eq!(name(&noise), None);
+        assert_eq!(name(&[]), None);
+        assert_eq!(name(&[0; 64]), None);
+        assert_eq!(name(b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0"), None);
+        assert_eq!(name(b"fLaC\0\0\0\x220123456789012345678901234567890123"), None);
+        // cut off anywhere: no panic, and no other codec than the real one
+        let files = [
+            mp4(&[track(b"vide", b"mp4v", &esds(0x61))]), mkv("V_MS/VFW/FOURCC", &[&[0u8; 16][..], b"XVID"].concat()),
+        ];
+        for (file, real) in files.iter().zip(["MPEG-2", "Xvid"]) {
+            for cut in 0..file.len() {
+                assert!(name(&file[..cut]).is_none_or(|n| n == real), "cut at {cut}");
+            }
+        }
+    }
+}

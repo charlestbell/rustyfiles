@@ -5990,6 +5990,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::FileVideoCamera,
+        t!("Önizlemede medya biçimi"),
+        Some(t!("Video, ses ve ham görüntü dosyalarının bilgilerine H.264, ProRes, ALAC veya Canon RAW gibi biçimi ekler")),
+        sw("preview-media-format", p, s.preview_media_format, |s, v| s.preview_media_format = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::FileImage,
         t!("Önizleme histogramı"),
         Some(t!("Sağdaki bölmede önizleme piksellerinin RGB dağılımını gösterir")),

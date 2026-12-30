@@ -131,6 +131,9 @@ pub struct Preview {
     /// Media/document properties (duration, resolution, …) for the current target.
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
     _media_task: Option<Task<()>>,
+    /// The codec in the current video or sound file (Settings, "Media format in the preview"); None in it: being read, or not known.
+    format: Option<(PathBuf, Option<String>)>,
+    _format_task: Option<Task<()>>,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
@@ -963,6 +966,8 @@ impl Preview {
             refreshed: false,
             media: None,
             _media_task: None,
+            format: None,
+            _format_task: None,
             size_cancel: Default::default(),
             images,
             _task: None,
@@ -2088,7 +2093,43 @@ impl Preview {
             None
         };
         let media = self.media.as_ref().filter(|(mp, _)| mp == path).map_or(&[][..], |(_, list)| list.as_slice());
-        item_property_rows(path, e, folder_size, media)
+        let mut rows = item_property_rows(path, e, folder_size, media);
+        if cx.global::<crate::settings::Settings>().preview_media_format
+            && let Some((_, Some(format))) = self.format.as_ref().filter(|(fp, _)| fp == path)
+        {
+            // right under the type, which names only the container
+            rows.insert(1, (t!("Biçim"), format.clone()));
+        }
+        rows
+    }
+
+    /// Reads the codec of `path` once, for the Format line. Asked for while drawing, so that the line comes for the file already
+    /// selected when the setting is turned on; with the setting off nothing is read.
+    fn want_format(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) {
+        let s = cx.global::<crate::settings::Settings>();
+        if !s.preview_media_format
+            || !s.preview_details
+            || e.is_dir()
+            || e.is_cloud_placeholder()
+            || !(matches!(self.effective_category(path, e), Category::Video | Category::Audio) || rf_core::media_format::is_other_media_ext(&e.ext))
+            || self.format.as_ref().is_some_and(|(fp, _)| fp == path)
+        {
+            return;
+        }
+        // (an item inside an archive: once its copy is there)
+        let Some(real) = self.real_of(path) else { return };
+        let p = path.to_path_buf();
+        self.format = Some((p.clone(), None));
+        let work = cx.background_spawn(async move { rf_core::media_format::format_name(&real) });
+        self._format_task = Some(cx.spawn(async move |this, cx| {
+            let Some(name) = work.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if v.format.as_ref().is_some_and(|(fp, _)| *fp == p) {
+                    v.format = Some((p, Some(name)));
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// The workspace tells the pane every frame where it sits: Some((w, h)) = at the bottom with that box, None = at the right.
@@ -2214,6 +2255,8 @@ impl Preview {
         self.spans = None;
         self.media = None;
         self._media_task = None;
+        self.format = None;
+        self._format_task = None;
         self.extra = None;
         self._extra_task = None;
         self.contents_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3278,6 +3321,7 @@ impl Preview {
         // (a peeked file's own details are shown, not the folder's)
         let (prop_path, prop_entry) = peek.as_ref().map(|(pp, pe)| (pp.clone(), pe.clone())).unwrap_or_else(|| (path.clone(), e.clone()));
         let mut props = v_flex().w_full().gap_1p5();
+        self.want_format(&prop_path, &prop_entry, cx);
         for (k, v) in self.property_rows(&prop_path, &prop_entry, cx) {
             props = props.child(prop_row(&p, k, v));
         }

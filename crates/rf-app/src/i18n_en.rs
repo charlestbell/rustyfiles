@@ -750,6 +750,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sekme sütununu aç", "Open the tabs column"),
     ("Sekmeler, tarayıcılardaki dikey sekmeler gibi pencerenin solunda bir sütunda durur; üstte bir şeritte değil.", "The tabs stand in a column down the left of the window instead of a strip across the top, as in browsers."),
     ("Önizlemede dosya bilgileri", "File details in the preview"),
+    ("Önizlemede medya biçimi", "Media format in the preview"),
+    ("Video, ses ve ham görüntü dosyalarının bilgilerine H.264, ProRes, ALAC veya Canon RAW gibi biçimi ekler", "Adds the format of video, audio and raw image files to their details, such as H.264, ProRes, ALAC or Canon RAW"),
     ("Önizleme histogramı", "Preview histogram"),
     ("RGB · Dosyadan önizleme", "RGB · File preview"),
     ("RGB · Gömülü önizleme", "RGB · Embedded preview"),
