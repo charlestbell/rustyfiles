@@ -1930,6 +1930,35 @@ pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElem
     found_mark(title, p, row).into_any_element()
 }
 
+/// One choice of a few that are seen together, as a child row: the whole row picks it. Its dot stands where [`sub`] has nothing, so
+/// the words line up with the other rows'.
+fn sub_radio(p: &Palette, id: &'static str, title: &str, desc: &str, on: bool, set: impl Fn(&mut Settings) + 'static) -> AnyElement {
+    note_setting(title, Some(desc));
+    let row = h_flex()
+        .id(id)
+        .min_h(px(48.))
+        .pl(px(28.))
+        .pr_4()
+        .py_2()
+        .gap_3()
+        .items_center()
+        .cursor_pointer()
+        // Tab reaches the row, Enter / Space picks it
+        .tab_index(0)
+        .hover(|d| d.bg(p.hover))
+        .child(crate::recycle_settings_view::radio(p, on))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().whitespace_normal().text_sm().child(title.to_string()))
+                // (plain text: the words of `desc_view` can be selected, which takes the click)
+                .child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(desc.to_string())),
+        )
+        .on_click(move |_, _, cx| settings::update(cx, |s| set(s)));
+    found_mark(title, p, row).into_any_element()
+}
+
 /// [`sub`] with the picture of what it is about in front of its words (the toolbar's buttons, discussion 676: "show each command's
 /// actual toolbar icon to the left of its name").
 fn sub_icon(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
@@ -5987,6 +6016,26 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Önizlemede dosya bilgileri"),
         Some(t!("Önizlemenin altında türü, boyutu, tarihleri ve konumu gösterir")),
         sw("preview-details", p, s.preview_details, |s, v| s.preview_details = v),
+    )));
+    let (pp, ratio_style) = (*p, s.preview_aspect_ratio_style);
+    v.push((ag(AppearanceGroup::Preview), toggle_expander(
+        "preview-aspect-ratio",
+        p,
+        L::Crop,
+        t!("Önizlemede en-boy oranı"),
+        Some(t!("Resimlerin bilgilerine 3:2, 16:9 veya 2.39:1 gibi en-boy oranını ekler")),
+        s.preview_aspect_ratio,
+        |s, v| s.preview_aspect_ratio = v,
+        move || {
+            use crate::settings::AspectRatioStyle as A;
+            [
+                ("aspect-ratio-readable", A::Readable, t!("Kolay okunur (varsayılan)"), t!("Bilinen oranların adını yazar: 16:9, Neredeyse 3:2 (25 px fazla yüksek) veya Özel yatay gibi")),
+                ("aspect-ratio-exact", A::Exact, t!("Kesin"), t!("Tam hesabı gösterir: 1960:1319 (1.486:1) gibi")),
+            ]
+            .map(|(id, style, title, desc)| Kid::of(sub_radio(&pp, id, title, desc, ratio_style == style, move |s| s.preview_aspect_ratio_style = style)))
+            .into()
+        },
+        cx,
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,

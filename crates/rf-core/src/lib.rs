@@ -3,6 +3,7 @@
 pub mod cliphist;
 pub mod ical;
 pub mod addrcmd;
+pub mod aspect_ratio;
 pub mod elf;
 pub mod entry;
 pub mod filediff;

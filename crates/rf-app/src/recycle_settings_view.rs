@@ -178,7 +178,7 @@ fn next_box(edit: &BinSettingsEdit, current: Option<usize>, back: bool) -> Optio
     }
 }
 
-fn radio(p: &Palette, on: bool) -> Div {
+pub(crate) fn radio(p: &Palette, on: bool) -> Div {
     div()
         .size(px(16.))
         .flex_shrink_0()

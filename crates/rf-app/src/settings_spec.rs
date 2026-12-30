@@ -760,6 +760,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("preview_open", Some(PreviewPane), Top),
     p("preview_position", Some(PreviewPane), Child),
     p("preview_details", Some(PreviewPane), Child),
+    p("preview_aspect_ratio", Some(PreviewPane), Child),
+    p("preview_aspect_ratio_style", Some(PreviewPane), Child),
     p("preview_histogram", Some(PreviewPane), Child),
     p("preview_folder_contents", Some(PreviewPane), Child),
     p("preview_autoplay_video", Some(PreviewPane), Child),
@@ -1545,6 +1547,8 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("folder_sizes_everything", "Klasör boyutlarını Everything'den al", Shown::Switch),
     ("folder_sizes_on_network", "Ağ sürücülerinde de hesapla", Shown::Switch),
     ("preview_details", "Önizlemede dosya bilgileri", Shown::Switch),
+    ("preview_aspect_ratio", "Önizlemede en-boy oranı", Shown::Switch),
+    ("preview_aspect_ratio_style", "Önizlemede en-boy oranı", Shown::Name),
     ("preview_histogram", "Önizleme histogramı", Shown::Switch),
     ("preview_folder_contents", "Önizlemede klasör içeriği", Shown::Switch),
     ("preview_autoplay_video", "Videolar kendiliğinden oynasın", Shown::Switch),
@@ -1808,7 +1812,7 @@ pub(crate) fn value_words(field: &str, s: &Settings) -> Option<String> {
 fn said(field: &str, s: &Settings) -> Option<String> {
     use crate::i18n::pct;
     use crate::settings::{
-        AnimPref, BackdropPref, DatePref, FerryVisibility, FolderAnimPref, GridLines, HeatDate, HeatStyle, InactiveTabStyle,
+        AspectRatioStyle, AnimPref, BackdropPref, DatePref, FerryVisibility, FolderAnimPref, GridLines, HeatDate, HeatStyle, InactiveTabStyle,
         LastTabClose, LayoutDirection, NewTabOpens, PlainDrag, SidebarRecyclePlace, SizeUnit, StartupPref, ThemePref, TransferProgress,
     };
     use rf_core::previewpane::PreviewPos;
@@ -1957,6 +1961,10 @@ fn said(field: &str, s: &Settings) -> Option<String> {
         "preview_position" => match s.preview_position {
             PreviewPos::Right => t!("Sağda").to_string(),
             PreviewPos::Bottom => t!("Altta").to_string(),
+        },
+        "preview_aspect_ratio_style" => match s.preview_aspect_ratio_style {
+            AspectRatioStyle::Readable => t!("Kolay okunur (varsayılan)").to_string(),
+            AspectRatioStyle::Exact => t!("Kesin").to_string(),
         },
         "sidebar_recycle_place" => match s.sidebar_recycle_place {
             SidebarRecyclePlace::Bottom => t!("En altta").to_string(),

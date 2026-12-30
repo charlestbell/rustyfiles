@@ -2085,7 +2085,12 @@ impl Preview {
             None
         };
         let media = self.media.as_ref().filter(|(mp, _)| mp == path).map_or(&[][..], |(_, list)| list.as_slice());
-        item_property_rows(path, e, folder_size, media)
+        let mut rows = item_property_rows(path, e, folder_size, media);
+        let settings = cx.global::<crate::settings::Settings>();
+        if settings.preview_aspect_ratio {
+            add_aspect_ratio(path, settings.preview_aspect_ratio_style, &mut rows);
+        }
+        rows
     }
 
     /// The workspace tells the pane every frame where it sits: Some((w, h)) = at the bottom with that box, None = at the right.
@@ -2620,6 +2625,43 @@ fn media_value_is_machine_graph(value: &str) -> bool {
     }
     value.chars().count() > 200
         && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).is_ok()
+}
+
+/// The aspect ratio under a picture's dimensions. Nothing is read for it: it comes from the line above.
+fn add_aspect_ratio(path: &Path, style: crate::settings::AspectRatioStyle, rows: &mut Vec<(&'static str, String)>) {
+    use rf_core::aspect_ratio::{AspectRatio, Off, aspect_ratio, sides};
+    let Some(at) = rows.iter().position(|(label, _)| *label == t!("Boyutlar")) else { return };
+    let Some((width, height)) = sides(&rows[at].1) else { return };
+    if style == crate::settings::AspectRatioStyle::Exact {
+        if let Some(ratio) = rf_core::aspect_ratio::exact(width, height) {
+            rows.insert(at + 1, (t!("En-boy oranı"), ratio));
+        }
+        return;
+    }
+    // A raw file has the camera's own size. So does a photo with a camera in its details, while its sides are whole blocks of 8 pixels
+    // as cameras save them: a cropped or exported photo keeps the camera's name, but seldom such sides.
+    let from_camera = || rows.iter().any(|(label, _)| *label == t!("Kamera")) && width % 8 == 0 && height % 8 == 0;
+    // (raw files the converter does not take: Hasselblad, Kodak, Phase One)
+    let ext = rf_convert::ext_of(path);
+    let camera_size = rf_convert::is_camera_raw(&ext) || matches!(&*ext, "3fr" | "fff" | "dcr" | "iiq") || from_camera();
+    let ratio = match aspect_ratio(width, height, camera_size) {
+        Some(AspectRatio::Standard(name)) => name,
+        Some(AspectRatio::Almost { name, px, side }) => match side {
+            Off::TooTall => t!("Neredeyse {ratio} ({n} px fazla yüksek)"),
+            Off::TooShort => t!("Neredeyse {ratio} ({n} px fazla alçak)"),
+            Off::TooWide => t!("Neredeyse {ratio} ({n} px fazla geniş)"),
+            Off::TooNarrow => t!("Neredeyse {ratio} ({n} px fazla dar)"),
+        }
+        .replace("{ratio}", &name)
+        .replace("{n}", &px.to_string()),
+        Some(AspectRatio::NearlySquare) => t!("Kareye yakın").to_string(),
+        Some(AspectRatio::Landscape) => t!("Özel yatay").to_string(),
+        Some(AspectRatio::Portrait) => t!("Özel dikey").to_string(),
+        Some(AspectRatio::ExtraWide) => t!("Çok geniş").to_string(),
+        Some(AspectRatio::ExtraTall) => t!("Çok uzun").to_string(),
+        None => return,
+    };
+    rows.insert(at + 1, (t!("En-boy oranı"), ratio));
 }
 
 pub(crate) fn item_property_rows(
@@ -3750,6 +3792,51 @@ mod tests {
         let rows = item_property_rows(Path::new(r"C:\parent\photo.jpg"), &entry, None, &media);
         assert_eq!(rows.len(), 6);
         assert!(rows.iter().any(|(_, value)| value == "1920 x 1080"));
+    }
+
+    #[test]
+    fn the_aspect_ratio_comes_right_under_the_dimensions() {
+        assert!(!crate::settings::Settings::default().preview_aspect_ratio, "off by default");
+        let entry = Entry::new("photo.jpg", EntryKind::File, 1024, 0, 0, 0);
+        let media = [("Boyutlar", "4032 × 3024".to_string()), ("Bit derinliği", "24".to_string())];
+        let mut rows = item_property_rows(Path::new(r"C:\parent\photo.jpg"), &entry, None, &media);
+        super::add_aspect_ratio(Path::new("photo.jpg"), Default::default(), &mut rows);
+        let at = rows.iter().position(|(_, value)| value == "4032 × 3024").unwrap();
+        assert_eq!(rows[at + 1].1, "4:3");
+        // a file without dimensions gets no line
+        let mut rows = item_property_rows(Path::new(r"C:\parent\song.mp3"), &entry, None, &[]);
+        let before = rows.len();
+        super::add_aspect_ratio(Path::new("song.mp3"), Default::default(), &mut rows);
+        assert_eq!(rows.len(), before);
+    }
+
+    #[test]
+    fn only_a_size_from_the_camera_may_be_a_little_off_its_ratio() {
+        use crate::t;
+        let ratio = |file: &str, size: &str, camera: bool| {
+            let mut rows = vec![(t!("Boyutlar"), size.to_string())];
+            if camera {
+                rows.push((t!("Kamera"), "NIKON D7000".to_string()));
+            }
+            super::add_aspect_ratio(Path::new(file), Default::default(), &mut rows);
+            rows[1].1.clone()
+        };
+        let almost = |text: &str, name: &str, n: &str| text.replace("{ratio}", name).replace("{n}", n);
+        assert_eq!(ratio("L1000.DNG", "3920 × 2638", false), "3:2");
+        assert_eq!(ratio("H5D.fff", "7327 x 5502", false), "4:3");
+        assert_eq!(ratio("DCS.dcr", "3012 x 4516", false), "2:3");
+        assert_eq!(ratio("a100.arw", "3881 × 2607", false), "3:2");
+        assert_eq!(ratio("photo.nef", "6048 × 4024", false), "3:2");
+        assert_eq!(ratio("photo.jpg", "4928 × 3264", true), "3:2");
+        assert_eq!(ratio("photo.jpg", "4928 × 3264", false), almost(t!("Neredeyse {ratio} ({n} px fazla alçak)"), "3:2", "21"));
+        assert_eq!(ratio("photo.jpg", "1920 × 1084", true), almost(t!("Neredeyse {ratio} ({n} px fazla yüksek)"), "16:9", "4"));
+    }
+
+    #[test]
+    fn the_exact_style_shows_the_math_even_for_a_raw_file() {
+        let mut rows = vec![(crate::t!("Boyutlar"), "3920 × 2638".to_string())];
+        super::add_aspect_ratio(Path::new("L1000.DNG"), crate::settings::AspectRatioStyle::Exact, &mut rows);
+        assert_eq!(rows[1], (crate::t!("En-boy oranı"), "1960:1319 (1.486:1)".to_string()));
     }
 
     #[test]

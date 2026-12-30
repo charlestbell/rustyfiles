@@ -100,6 +100,23 @@ pub enum DefaultView {
     Adaptive,
 }
 
+/// How the preview's details say a picture's aspect ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AspectRatioStyle {
+    /// The names people know: 16:9, Almost 3:2 (25 px too tall), Custom landscape.
+    #[default]
+    Readable,
+    /// The sides divided: 1960:1319 (1.486:1).
+    Exact,
+}
+
+impl AspectRatioStyle {
+    fn is_readable(&self) -> bool {
+        *self == AspectRatioStyle::Readable
+    }
+}
+
 /// Checking copies after they are written (our engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1520,6 +1537,11 @@ pub struct Settings {
     /// An RGB histogram of the picture displayed in the right pane.
     #[serde(skip_serializing_if = "is_false")]
     pub preview_histogram: bool,
+    /// The aspect ratio of a picture under its dimensions, in the details of the preview. Off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub preview_aspect_ratio: bool,
+    #[serde(skip_serializing_if = "AspectRatioStyle::is_readable")]
+    pub preview_aspect_ratio_style: AspectRatioStyle,
     /// The preview pane lists what is in the selected folder (issue 4163). Off.
     pub preview_folder_contents: bool,
     pub preview_autoplay_video: bool,
@@ -3511,6 +3533,8 @@ impl Default for Settings {
             tab_terminal_button: true,
             preview_details: true,
             preview_histogram: false,
+            preview_aspect_ratio: false,
+            preview_aspect_ratio_style: AspectRatioStyle::Readable,
             preview_folder_contents: false,
             preview_autoplay_video: false,
             preview_autoplay_audio: false,
@@ -4938,6 +4962,27 @@ fn following_pinned_folders_is_opt_in() {
     s.sidebar_tree_follow_pins = true;
     let saved = toml::to_string_pretty(&s).unwrap();
     assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_follow_pins);
+}
+
+#[cfg(test)]
+mod aspect_ratio_style_tests {
+    use super::{AspectRatioStyle, Settings};
+
+    #[test]
+    fn the_aspect_ratio_is_easy_to_read_unless_exact_is_chosen() {
+        let read = |text: &str| Settings::parse_lenient(text).unwrap();
+        // a file from before there was a choice
+        let old = read("preview_aspect_ratio = true\n");
+        assert!(old.preview_aspect_ratio);
+        assert_eq!(old.preview_aspect_ratio_style, AspectRatioStyle::Readable);
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("preview_aspect_ratio_style"), "the default is not written");
+        let unknown = read("preview_aspect_ratio = true\npreview_aspect_ratio_style = \"unknown\"\n");
+        assert!(unknown.preview_aspect_ratio, "an unknown style leaves the other settings alone");
+        assert_eq!(unknown.preview_aspect_ratio_style, AspectRatioStyle::Readable);
+        let saved = toml::to_string_pretty(&Settings { preview_aspect_ratio_style: AspectRatioStyle::Exact, ..Default::default() }).unwrap();
+        assert!(saved.contains("preview_aspect_ratio_style = \"exact\""));
+        assert_eq!(read(&saved).preview_aspect_ratio_style, AspectRatioStyle::Exact);
+    }
 }
 
 #[cfg(test)]
