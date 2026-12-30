@@ -6,7 +6,7 @@
 //! is not known here is shown as the four letters the file has.
 //!
 //! A camera's raw photo is named after its maker ("Canon RAW"), a .dng "Digital Negative", and an ordinary picture by what the
-//! letters of its format stand for ("Portable Network Graphics").
+//! letters of its format stand for ("Portable Network Graphics"). A game's texture says how its pixels are packed ("BC7 (sRGB)").
 
 #![forbid(unsafe_code)]
 
@@ -40,7 +40,8 @@ pub fn format_name(path: &Path) -> Option<String> {
         }
     }
     if is_image_ext(&ext) {
-        return image_name(&start(&mut f, 4096)?, &ext).map(str::to_string);
+        let b = start(&mut f, 4096)?;
+        return texture_format(&b).or_else(|| image_name(&b, &ext).map(str::to_string));
     }
     format_name_of(&mut f, len, is_sound_ext(&ext))
 }
@@ -318,7 +319,7 @@ fn wave_name(tag: u16) -> Option<Name> {
 fn is_image_ext(ext: &str) -> bool {
     [
         "jpg jpeg jpe jfif jfi jif jps mpo jls jxs jp2 jpg2 j2k jpf jpx jpm j2c jpc jph jhc mj2 jxl jxr wdp hdp png apng pns gif webp heic heics heif heifs hif avci avif avifs",
-        "tif tiff bmp dib ico cur ani psd psb pdd svg svgz eps ai cdr wmf emf wmz emz cgm odg hvif tvg qoi bpg flif mng jng pgf icns dds ktx ktx2 pvr vtf",
+        "tif tiff bmp dib ico cur ani psd psb pdd svg svgz eps ai cdr wmf emf wmz emz cgm odg hvif tvg qoi bpg flif mng jng pgf icns dds ktx ktx2 pvr vtf astc basis pkm crn blp",
         "pbm pgm ppm pnm pam pfm pcx dcx tga icb vda vst iff ilbm lbm ham pct pict pic sgi rgb rgba bw ras sun xbm xpm xwd wbmp fli flc ff miff nrrd cal",
         "exr hdr rgbe dpx cin fits fit fts dcm ecw sid jbg jbig bie jb2 jbig2 djvu djv fpx pcd sct cd5 cpt kra ora xcf psp pspimage clip sai pdn pld afphoto afdesign",
     ]
@@ -396,7 +397,12 @@ const IMAGE_MARKS: &[(&str, usize, &[u8], &str)] = &[
     ("pvr", 0, b"PVR\x03", "PowerVR Texture"),
     ("pvr", 0, b"PVRT", "PowerVR Texture"),
     ("pvr", 0, b"GBIX", "PowerVR Texture"),
+    ("pvr", 44, b"PVR!", "PowerVR Texture"),
     ("vtf", 0, b"VTF\0", "Valve Texture Format"),
+    ("basis", 0, b"sB", "Basis Universal"),
+    ("pkm", 0, b"PKM ", "Ericsson Texture"),
+    ("crn", 0, b"Hx", "Crunch"),
+    ("blp", 0, b"BLP", "Blizzard Texture"),
     ("pcx", 2, b"\x01", "PiCture eXchange"),
     ("dcx", 0, b"\xb1\x68\xde\x3a", "Multi-page PCX"),
     ("", 8, b"ILBM", "InterLeaved BitMap"),
@@ -488,6 +494,116 @@ fn image_name(b: &[u8], ext: &str) -> Option<&'static str> {
         }),
         _ => IMAGE_ENDINGS.iter().find(|(exts, _)| one_of(exts, ext) && is_binary(b)).map(|(_, name)| *name),
     }
+}
+
+// ---------------------------------------------------------------- game textures
+
+/// The ways to pack a texture's pixels, with the numbers that DirectX (DDS), Vulkan (KTX 2), PowerVR and OpenGL (KTX) have for them.
+const PACKINGS: &[(&str, [&[u32]; 4])] = &[
+    ("BC1 (DXT1)", [&[70, 71, 72], &[131, 132, 133, 134], &[7], &[0x83F0, 0x83F1, 0x8C4C, 0x8C4D]]),
+    ("BC2 (DXT3)", [&[73, 74, 75], &[135, 136], &[8, 9], &[0x83F2, 0x8C4E]]),
+    ("BC3 (DXT5)", [&[76, 77, 78], &[137, 138], &[10, 11], &[0x83F3, 0x8C4F]]),
+    ("BC4", [&[79, 80, 81], &[139, 140], &[12], &[0x8DBB, 0x8DBC]]),
+    ("BC5", [&[82, 83, 84], &[141, 142], &[13], &[0x8DBD, 0x8DBE]]),
+    ("BC6H", [&[94, 95, 96], &[143, 144], &[14], &[0x8E8E, 0x8E8F]]),
+    ("BC7", [&[97, 98, 99], &[145, 146], &[15], &[0x8E8C, 0x8E8D]]),
+    ("ETC1", [&[], &[], &[6], &[0x8D64]]),
+    ("ETC2", [&[], &[147, 148, 149, 150, 151, 152], &[22, 23, 24], &[0x9274, 0x9275, 0x9276, 0x9277, 0x9278, 0x9279]]),
+    ("EAC", [&[], &[153, 154, 155, 156], &[25, 26], &[0x9270, 0x9271, 0x9272, 0x9273]]),
+    ("PVRTC", [&[], &[], &[0, 1, 2, 3], &[0x8C00, 0x8C01, 0x8C02, 0x8C03]]),
+    ("PVRTC-II", [&[], &[], &[4, 5], &[]]),
+    ("Uncompressed R8", [&[61], &[9], &[], &[]]),
+    ("Uncompressed RG8", [&[49], &[16], &[], &[]]),
+    ("Uncompressed RGB8", [&[], &[23, 29], &[], &[0x8051, 0x8C41]]),
+    ("Uncompressed RGBA8", [&[28, 29], &[37, 43], &[], &[0x8058, 0x8C43]]),
+    ("Uncompressed BGRA8", [&[87, 91], &[44, 50], &[], &[]]),
+    ("Uncompressed RGB10A2", [&[24], &[], &[], &[]]),
+    ("Uncompressed RG11B10F", [&[26], &[], &[], &[]]),
+    ("Uncompressed RGBA16F", [&[10], &[97], &[], &[0x881A]]),
+    ("Uncompressed RGBA32F", [&[2], &[109], &[], &[0x8814]]),
+];
+/// Those of the numbers that mean sRGB (PowerVR has a field of its own for it).
+const SRGB: [&[u32]; 4] = [
+    &[29, 72, 75, 78, 91, 99],
+    &[29, 43, 50, 132, 134, 136, 138, 146, 148, 150, 152],
+    &[],
+    &[0x8C41, 0x8C43, 0x8C4C, 0x8C4D, 0x8C4E, 0x8C4F, 0x8E8D, 0x9275, 0x9277, 0x9279],
+];
+const DIRECTX: usize = 0;
+const VULKAN: usize = 1;
+const POWERVR: usize = 2;
+const OPENGL: usize = 3;
+/// In the order in which all of them number these.
+const ASTC_BLOCKS: [&str; 14] = ["4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12"];
+
+/// The name for a number, and whether it means sRGB.
+fn packing(whose: usize, n: u32) -> Option<(String, bool)> {
+    let (block, srgb) = match (whose, n) {
+        (VULKAN, 157..=184) => ((n - 157) / 2, n % 2 == 0),
+        (POWERVR, 27..=40) => (n - 27, false),
+        (OPENGL, 0x93B0..=0x93BD) => (n - 0x93B0, false),
+        (OPENGL, 0x93D0..=0x93DD) => (n - 0x93D0, true),
+        _ => return PACKINGS.iter().find(|p| p.1[whose].contains(&n)).map(|p| (p.0.to_string(), SRGB[whose].contains(&n))),
+    };
+    Some((format!("ASTC {}", ASTC_BLOCKS[block as usize]), srgb))
+}
+
+/// How the pixels of a game's texture are packed, which matters more to the people who make them than the file around it; "sRGB"
+/// (colours, not data such as a normal map) only where the file says so. `None`: no texture, or a number not known here, and the
+/// file's own name has to do.
+fn texture_format(b: &[u8]) -> Option<String> {
+    let u32_at = |at| four(b, at).map(u32::from_le_bytes);
+    let (name, srgb) = match b {
+        [b'D', b'D', b'S', b' ', ..] => match &four(b, 84)? {
+            // no code: so many bits for a pixel, and which of them are red, green, blue and alpha
+            _ if u32_at(80)? & 4 == 0 => match (u32_at(88)?, u32_at(92)?, u32_at(104)?) {
+                (32, 0xFF_0000, 0xFF00_0000) => packing(DIRECTX, 87)?,
+                (32, 0xFF, 0xFF00_0000) => packing(DIRECTX, 28)?,
+                (24, 0xFF_0000, _) => ("Uncompressed BGR8".into(), false),
+                (bits @ 1..=128, ..) => (format!("Uncompressed, {bits}-bit"), false),
+                _ => return None,
+            },
+            b"DX10" => packing(DIRECTX, u32_at(128)?)?,
+            b"DXT1" => packing(DIRECTX, 71)?,
+            b"DXT2" | b"DXT3" => packing(DIRECTX, 74)?,
+            b"DXT4" | b"DXT5" => packing(DIRECTX, 77)?,
+            b"ATI1" | b"BC4U" | b"BC4S" => packing(DIRECTX, 80)?,
+            b"ATI2" | b"BC5U" | b"BC5S" => packing(DIRECTX, 83)?,
+            // Direct3D 9's own numbers in place of a code
+            [113, 0, 0, 0] => packing(DIRECTX, 10)?,
+            [116, 0, 0, 0] => packing(DIRECTX, 2)?,
+            _ => return None,
+        },
+        [0xAB, b'K', b'T', b'X', b' ', b'2', b'0', ..] => match u32_at(12)? {
+            // no format of its own: the data format descriptor has the colour model, and 2 for sRGB
+            0 => {
+                let dfd = u32_at(48)? as usize;
+                let model = match b.get(dfd.checked_add(12)?)? {
+                    163 => "Basis Universal (ETC1S)",
+                    166 => "Basis Universal (UASTC)",
+                    _ => return None,
+                };
+                (model.into(), b.get(dfd + 14) == Some(&2))
+            }
+            n => packing(VULKAN, n)?,
+        },
+        [0xAB, b'K', b'T', b'X', b' ', b'1', b'1', ..] => {
+            let n = four(b, 28)?;
+            packing(OPENGL, if b.get(12) == Some(&1) { u32::from_le_bytes(n) } else { u32::from_be_bytes(n) })?
+        }
+        [0x13, 0xAB, 0xA1, 0x5C, x, y, 1, ..] => (format!("ASTC {x}x{y}"), false),
+        // Valve's numbers, as DirectX's
+        [b'V', b'T', b'F', 0, ..] => packing(DIRECTX, match u32_at(52)? { 0 => 28, 12 => 87, 13 | 20 => 71, 14 => 74, 15 => 77, 24 => 10, _ => return None })?,
+        // (the upper half holds the channels' names when the pixels are not compressed)
+        [b'P', b'V', b'R', 3, ..] if u32_at(12)? == 0 => (packing(POWERVR, u32_at(8)?)?.0, u32_at(16)? == 1),
+        [b's', b'B', ..] if b.len() > 77 => (match b[20] { 0 => "Basis Universal (ETC1S)", 1 => "Basis Universal (UASTC)", _ => return None }.into(), false),
+        _ => return None,
+    };
+    Some(match name.strip_suffix(')') {
+        _ if !srgb => name,
+        Some(start) => format!("{start}, sRGB)"),
+        None => format!("{name} (sRGB)"),
+    })
 }
 
 // ---------------------------------------------------------------- raw photos
@@ -1084,7 +1200,7 @@ fn mxf(b: &[u8]) -> Option<Name> {
 mod tests {
     use std::io::Cursor;
 
-    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, format_name_of, image_name, is_image_ext, media_kind, raw_brand, raw_photo};
+    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, format_name_of, image_name, is_image_ext, media_kind, raw_brand, raw_photo, texture_format};
 
     fn name(bytes: &[u8]) -> Option<String> {
         format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, false)
@@ -1300,6 +1416,38 @@ mod tests {
         ] {
             assert_eq!(image_name(file, ext), want, "{ext}");
         }
+    }
+
+    #[test]
+    fn textures_say_how_their_pixels_are_packed() {
+        // a header with these numbers at these places
+        let file = |mark: &[u8], at: &[(usize, u32)]| {
+            let mut b = vec![0; 160];
+            b[..mark.len()].copy_from_slice(mark);
+            for (at, n) in at {
+                b[*at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            b
+        };
+        let code = |c: &[u8; 4]| u32::from_le_bytes(*c);
+        let dx10 = |n| file(b"DDS ", &[(80, 4), (84, code(b"DX10")), (128, n)]);
+        let ktx2 = |n| file(b"\xabKTX 20\xbb", &[(12, n)]);
+        let ktx = |n| file(b"\xabKTX 11\xbb", &[(12, 0x0403_0201), (28, n)]);
+        for (b, want) in [
+            (file(b"DDS ", &[(80, 4), (84, code(b"DXT1"))]), Some("BC1 (DXT1)")), (file(b"DDS ", &[(80, 4), (84, code(b"ATI2"))]), Some("BC5")),
+            (file(b"DDS ", &[(80, 0x41), (88, 32), (92, 0xFF_0000), (104, 0xFF00_0000)]), Some("Uncompressed BGRA8")),
+            (file(b"DDS ", &[(80, 0x41), (88, 16), (92, 0xF00)]), Some("Uncompressed, 16-bit")),
+            (dx10(72), Some("BC1 (DXT1, sRGB)")), (dx10(95), Some("BC6H")), (dx10(98), Some("BC7")), (dx10(99), Some("BC7 (sRGB)")), (dx10(9999), None),
+            (ktx2(145), Some("BC7")), (ktx2(146), Some("BC7 (sRGB)")), (ktx2(141), Some("BC5")), (ktx2(142), Some("BC5")), (ktx2(157), Some("ASTC 4x4")), (ktx2(184), Some("ASTC 12x12 (sRGB)")),
+            (file(b"\xabKTX 20\xbb", &[(48, 104), (116, 166 | 2 << 16)]), Some("Basis Universal (UASTC, sRGB)")),
+            (file(b"\xabKTX 20\xbb", &[(48, u32::MAX)]), None),
+            (ktx(0x8D64), Some("ETC1")), (ktx(0x93B7), Some("ASTC 8x8")), (ktx(0x9279), Some("ETC2 (sRGB)")), (ktx(1), None),
+            (b"\x13\xab\xa1\x5c\x06\x06\x01".to_vec(), Some("ASTC 6x6")), (file(b"VTF\0", &[(52, 15)]), Some("BC3 (DXT5)")),
+            (file(b"PVR\x03", &[(8, 15), (16, 1)]), Some("BC7 (sRGB)")), (b"DDS ".to_vec(), None),
+        ] {
+            assert_eq!(texture_format(&b).as_deref(), want, "{b:x?}");
+        }
+        assert_eq!(image_name(b"DDS ", "dds"), Some("DirectDraw Surface"), "for a number that is not known");
     }
 
     #[test]
