@@ -507,6 +507,19 @@ fn is_rich(e: &Entry) -> bool {
     matches!(icons::category(e), Category::Image | Category::Video | Category::Audio | Category::Pdf | Category::Document | Category::Spreadsheet)
 }
 
+/// Whether Settings asks for the format of this kind of file: the switch for all of them, and the kind's own.
+fn format_wanted(s: &crate::settings::Settings, ext: &str, category: Category) -> bool {
+    use rf_core::media_format::{MediaKind, media_kind};
+    s.preview_media_format
+        && match (media_kind(ext), category) {
+            (Some(MediaKind::Image), _) => s.preview_format_image,
+            (Some(MediaKind::RawImage), _) => s.preview_format_raw,
+            (Some(MediaKind::Audio), _) | (None, Category::Audio) => s.preview_format_audio,
+            (Some(MediaKind::Video), _) | (None, Category::Video) => s.preview_format_video,
+            _ => false,
+        }
+}
+
 fn category_for_ts(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>) -> Category {
     if !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("ts") {
         if ts_video.is_some_and(|(tp, is_vid)| tp == path && *is_vid) {
@@ -2094,7 +2107,7 @@ impl Preview {
         };
         let media = self.media.as_ref().filter(|(mp, _)| mp == path).map_or(&[][..], |(_, list)| list.as_slice());
         let mut rows = item_property_rows(path, e, folder_size, media);
-        if cx.global::<crate::settings::Settings>().preview_media_format
+        if format_wanted(cx.global::<crate::settings::Settings>(), &e.ext, self.effective_category(path, e))
             && let Some((_, Some(format))) = self.format.as_ref().filter(|(fp, _)| fp == path)
         {
             // right under the type, which names only the container
@@ -2107,11 +2120,10 @@ impl Preview {
     /// selected when the setting is turned on; with the setting off nothing is read.
     fn want_format(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) {
         let s = cx.global::<crate::settings::Settings>();
-        if !s.preview_media_format
-            || !s.preview_details
+        if !s.preview_details
+            || !format_wanted(s, &e.ext, self.effective_category(path, e))
             || e.is_dir()
             || e.is_cloud_placeholder()
-            || !(matches!(self.effective_category(path, e), Category::Video | Category::Audio) || rf_core::media_format::is_other_media_ext(&e.ext))
             || self.format.as_ref().is_some_and(|(fp, _)| fp == path)
         {
             return;
@@ -3634,6 +3646,25 @@ mod clear_tip_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_format_switch_answers_for_its_own_kind() {
+        use super::Category::{Audio, Image, Other, Video};
+        let files = [("mp4", Video), ("jpg", Image), ("dng", Image), ("mp3", Audio)];
+        let on = |s: &crate::settings::Settings| files.map(|(ext, category)| super::format_wanted(s, ext, category));
+        let mut s = crate::settings::Settings::default();
+        assert_eq!(on(&s), [false; 4], "off until somebody turns it on");
+        // a settings file from before the four switches
+        s.preview_media_format = true;
+        assert_eq!(on(&s), [true; 4]);
+        s.preview_format_video = false;
+        assert_eq!(on(&s), [false, true, true, true]);
+        s.preview_format_image = false;
+        assert_eq!(on(&s), [false, false, true, true]);
+        s.preview_format_raw = false;
+        assert_eq!(on(&s), [false, false, false, true]);
+        assert!(!super::format_wanted(&s, "txt", Other));
+    }
+
     #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);

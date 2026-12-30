@@ -5,7 +5,8 @@
 //! program streams, MXF, Ogg, R3D, RealMedia, NSV, DV and a few old ones. A file with a picture gives its video codec. A name that
 //! is not known here is shown as the four letters the file has.
 //!
-//! A camera's raw photo is named after its maker ("Canon RAW"), a .dng "Digital Negative".
+//! A camera's raw photo is named after its maker ("Canon RAW"), a .dng "Digital Negative", and an ordinary picture by what the
+//! letters of its format stand for ("Portable Network Graphics").
 
 #![forbid(unsafe_code)]
 
@@ -33,14 +34,38 @@ pub fn format_name(path: &Path) -> Option<String> {
         return Some("Uncompressed YUV".into());
     }
     if let Some(brand) = raw_brand(&ext) {
-        return raw_photo(&mut f, len, &ext, brand);
+        let raw = raw_photo(&mut f, len, &ext, brand);
+        if raw.is_some() || !is_image_ext(&ext) {
+            return raw;
+        }
+    }
+    if is_image_ext(&ext) {
+        return image_name(&start(&mut f, 4096)?, &ext).map(str::to_string);
     }
     format_name_of(&mut f, len, is_sound_ext(&ext))
 }
 
-/// Whether the preview asks for a format although the file list counts this ending as neither video nor sound.
-pub fn is_other_media_ext(ext: &str) -> bool {
-    is_other_video_ext(ext) || raw_brand(ext).is_some()
+/// The four kinds that Settings turns on and off one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Image,
+    RawImage,
+    Audio,
+}
+
+/// The kind of a file with this ending, if it can have a format line; `None` leaves it to the file list's own kinds.
+pub fn media_kind(ext: &str) -> Option<MediaKind> {
+    // (.tif comes first: it is in the raw list only for the few cameras that wrote their raw photos under that name)
+    if is_image_ext(ext) {
+        Some(MediaKind::Image)
+    } else if raw_brand(ext).is_some() {
+        Some(MediaKind::RawImage)
+    } else if is_sound_ext(ext) || ext == "mp2" {
+        Some(MediaKind::Audio)
+    } else {
+        is_other_video_ext(ext).then_some(MediaKind::Video)
+    }
 }
 
 /// Names of video and sound files that the file list's kinds do not count as either, and that are read here all the same.
@@ -49,7 +74,7 @@ fn is_other_video_ext(ext: &str) -> bool {
     matches!(
         ext,
         "ogv" | "asf" | "m2v" | "m1v" | "vob" | "3g2" | "f4v" | "f4p" | "f4a" | "f4b" | "divx" | "m4b" | "m4p" | "mka" | "oga" | "mp2" | "mpe" | "mpv"
-            | "ts" | "mod" | "svi" | "dv" | "crm" | "yuv" | "rm" | "rmvb" | "nsv" | "roq" | "amv" | "mng" | "gifv" | "qt" | "drc" | "viv"
+            | "ts" | "mod" | "svi" | "dv" | "crm" | "yuv" | "rm" | "rmvb" | "nsv" | "roq" | "amv" | "gifv" | "qt" | "drc" | "viv"
             | "ari" | "264" | "h264" | "265" | "h265" | "hevc"
     )
 }
@@ -76,7 +101,6 @@ pub fn format_name_of<R: Read + Seek>(r: &mut R, len: u64, sound: bool) -> Optio
         [b'N', b'S', b'V', b'f' | b's', ..] => nsv(&start(r, HEAD)?, &mut found)?,
         [0x84, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, ..] => found.video("RoQ".into()),
         [b'A', b'R', b'R', b'I', ..] => found.video("ARRIRAW".into()),
-        [0x8A, b'M', b'N', b'G', ..] => found.video("MNG".into()),
         [b'B', b'B', b'C', b'D', ..] => found.video("Dirac".into()),
         [0, _, _, b'\r', b'\n', b'V', b'e', b'r', b's', b'i', b'o', b'n', b':', b'V', b'i', b'v'] => found.video("Vivo".into()),
         [0, 0, 1, 0xBA | 0xB3, ..] => found.video(raw_stream(&start(r, HEAD)?)?.into()),
@@ -289,6 +313,183 @@ fn wave_name(tag: u16) -> Option<Name> {
     )
 }
 
+// ---------------------------------------------------------------- ordinary pictures
+
+fn is_image_ext(ext: &str) -> bool {
+    [
+        "jpg jpeg jpe jfif jfi jif jps mpo jls jxs jp2 jpg2 j2k jpf jpx jpm j2c jpc jph jhc mj2 jxl jxr wdp hdp png apng pns gif webp heic heics heif heifs hif avci avif avifs",
+        "tif tiff bmp dib ico cur ani psd psb pdd svg svgz eps ai cdr wmf emf wmz emz cgm odg hvif tvg qoi bpg flif mng jng pgf icns dds ktx ktx2 pvr vtf",
+        "pbm pgm ppm pnm pam pfm pcx dcx tga icb vda vst iff ilbm lbm ham pct pict pic sgi rgb rgba bw ras sun xbm xpm xwd wbmp fli flc ff miff nrrd cal",
+        "exr hdr rgbe dpx cin fits fit fts dcm ecw sid jbg jbig bie jb2 jbig2 djvu djv fpx pcd sct cd5 cpt kra ora xcf psp pspimage clip sai pdn pld afphoto afdesign",
+    ]
+    .iter()
+    .any(|line| one_of(line, ext))
+}
+
+fn one_of(list: &str, ext: &str) -> bool {
+    list.split(' ').any(|e| e == ext)
+}
+
+/// Not a text file under a borrowed name.
+fn is_binary(b: &[u8]) -> bool {
+    b.iter().any(|&c| c < 9)
+}
+
+/// What a picture's first bytes say it is: the endings a line counts for (none: whatever the file is called), where the mark
+/// lies, the mark and the name. The first line that fits is taken, so the endings that say more than the mark come first.
+#[rustfmt::skip]
+const IMAGE_MARKS: &[(&str, usize, &[u8], &str)] = &[
+    ("jfif jfi jif", 0, b"\xff\xd8\xff", "JPEG File Interchange Format"),
+    ("jps", 0, b"\xff\xd8\xff", "JPEG Stereo"),
+    ("mpo", 0, b"\xff\xd8\xff", "Multi-Picture Format"),
+    ("", 0, b"\xff\xd8\xff\xf7", "JPEG-LS"),
+    ("", 0, b"\xff\xd8\xff", "Joint Photographic Experts Group"),
+    ("", 0, b"\xff\x10\xff\x50", "JPEG XS"),
+    ("", 0, b"\0\0\0\x0cJXS ", "JPEG XS"),
+    ("mj2", 0, b"\0\0\0\x0cjP  ", "Motion JPEG 2000"),
+    ("", 0, b"\0\0\0\x0cjP  ", "JPEG 2000"),
+    ("", 0, b"\xff\x4f\xff\x51", "JPEG 2000"),
+    ("", 0, b"\0\0\0\x0cJXL ", "JPEG XL"),
+    ("jxl", 0, b"\xff\x0a", "JPEG XL"),
+    ("", 0, b"II\xbc\x01", "JPEG XR"),
+    ("apng", 0, b"\x89PNG\r\n", "Animated Portable Network Graphics"),
+    ("pns", 0, b"\x89PNG\r\n", "PNG Stereo"),
+    ("", 0, b"\x89PNG\r\n", "Portable Network Graphics"),
+    ("", 0, b"\x8aMNG", "Multiple-image Network Graphics"),
+    ("", 0, b"\x8bJNG", "JPEG Network Graphics"),
+    ("", 0, b"GIF8", "Graphics Interchange Format"),
+    ("", 8, b"WEBP", "WebP"),
+    ("", 0, b"II\x2a\0", "Tag Image File Format"),
+    ("", 0, b"MM\0\x2a", "Tag Image File Format"),
+    ("", 0, b"II\x2b\0", "Tag Image File Format"),
+    ("", 0, b"MM\0\x2b", "Tag Image File Format"),
+    ("dib", 0, b"\x28\0\0\0", "Device-Independent Bitmap"),
+    ("ico cur", 0, b"\0\0\x01\0", "Windows Icon"),
+    ("ico cur", 0, b"\0\0\x02\0", "Windows Cursor"),
+    ("ani", 8, b"ACON", "Animated Cursor"),
+    ("", 0, b"8BPS\0\x01", "Photoshop Document"),
+    ("", 0, b"8BPS\0\x02", "Photoshop Big"),
+    ("eps", 0, b"%!PS", "Encapsulated PostScript"),
+    ("eps", 0, b"\xc5\xd0\xd3\xc6", "Encapsulated PostScript"),
+    ("ai", 0, b"%!PS", "Adobe Illustrator Artwork"),
+    ("ai", 0, b"%PDF", "Adobe Illustrator Artwork"),
+    ("cdr", 8, b"CDR", "CorelDRAW"),
+    ("cdr", 8, b"cdr", "CorelDRAW"),
+    ("cdr", 0, b"PK\x03\x04", "CorelDRAW"),
+    ("wmf", 0, b"\xd7\xcd\xc6\x9a", "Windows Metafile"),
+    ("wmf", 0, b"\x01\0\x09\0", "Windows Metafile"),
+    ("wmz", 0, b"\x1f\x8b", "Windows Metafile (compressed)"),
+    ("emf", 40, b" EMF", "Enhanced Metafile"),
+    ("emz", 0, b"\x1f\x8b", "Enhanced Metafile (compressed)"),
+    ("svgz", 0, b"\x1f\x8b", "Scalable Vector Graphics (compressed)"),
+    ("cgm", 0, b"BEGMF", "Computer Graphics Metafile"),
+    ("odg", 38, b"application/vnd.oasis.opendocument.graphics", "OpenDocument Graphics"),
+    ("hvif", 0, b"ncif", "Haiku Vector Icon Format"),
+    ("tvg", 0, b"\x72\x56", "TinyVG"),
+    ("", 0, b"qoif", "Quite OK Image Format"),
+    ("", 0, b"BPG\xfb", "Better Portable Graphics"),
+    ("", 0, b"FLIF", "Free Lossless Image Format"),
+    ("pgf", 0, b"PGF", "Progressive Graphics File"),
+    ("icns", 0, b"icns", "Apple Icon Image"),
+    ("", 0, b"DDS ", "DirectDraw Surface"),
+    ("", 0, b"\xabKTX ", "Khronos Texture"),
+    ("pvr", 0, b"PVR\x03", "PowerVR Texture"),
+    ("pvr", 0, b"PVRT", "PowerVR Texture"),
+    ("pvr", 0, b"GBIX", "PowerVR Texture"),
+    ("vtf", 0, b"VTF\0", "Valve Texture Format"),
+    ("pcx", 2, b"\x01", "PiCture eXchange"),
+    ("dcx", 0, b"\xb1\x68\xde\x3a", "Multi-page PCX"),
+    ("", 8, b"ILBM", "InterLeaved BitMap"),
+    ("", 8, b"PBM ", "InterLeaved BitMap"),
+    ("ilbm lbm ham", 0, b"FORM", "InterLeaved BitMap"),
+    ("iff", 0, b"FORM", "Interchange File Format"),
+    ("pct pict pic", 522, b"\0\x11\x02\xff", "QuickDraw Picture"),
+    ("pct pict pic", 522, b"\x11\x01", "QuickDraw Picture"),
+    ("pic", 0, b"\x53\x80\xf6\x34", "Softimage PIC"),
+    ("pic", 0, b"\x34\x12", "PICtor"),
+    ("hdr rgbe pic", 0, b"#?R", "Radiance HDR"),
+    ("sgi rgb rgba bw", 0, b"\x01\xda", "Silicon Graphics Image"),
+    ("ras sun", 0, b"\x59\xa6\x6a\x95", "Sun Raster"),
+    ("xbm", 0, b"#define", "X BitMap"),
+    ("xpm", 0, b"/* XPM", "X PixMap"),
+    ("xwd", 4, b"\0\0\0\x07", "X Window Dump"),
+    ("fli flc", 4, b"\x11\xaf", "Autodesk FLIC"),
+    ("fli flc", 4, b"\x12\xaf", "Autodesk FLIC"),
+    ("ff", 0, b"farbfeld", "Farbfeld"),
+    ("miff", 0, b"id=ImageMagick", "Magick Image File Format"),
+    ("nrrd", 0, b"NRRD", "Nearly Raw Raster Data"),
+    ("cal", 0, b"srcdocid:", "CALS Raster"),
+    ("", 0, b"\x76\x2f\x31\x01", "OpenEXR"),
+    ("dpx", 0, b"SDPX", "Digital Picture Exchange"),
+    ("dpx", 0, b"XPDS", "Digital Picture Exchange"),
+    ("cin", 0, b"\x80\x2a\x5f\xd7", "Cineon Image File Format"),
+    ("cin", 0, b"\xd7\x5f\x2a\x80", "Cineon Image File Format"),
+    ("fits fit fts", 0, b"SIMPLE  =", "Flexible Image Transport System"),
+    ("dcm", 128, b"DICM", "Digital Imaging and Communications in Medicine"),
+    ("sid", 0, b"msid", "Multiresolution Seamless Image Database"),
+    ("jb2 jbig2", 0, b"\x97JB2", "Joint Bi-level Image Experts Group 2"),
+    ("djvu djv", 0, b"AT&TFORM", "DjVu"),
+    ("fpx", 0, b"\xd0\xcf\x11\xe0", "FlashPix"),
+    ("pcd", 2048, b"PCD_IPI", "Kodak Photo CD"),
+    ("sct", 80, b"CT", "Scitex Continuous Tone"),
+    ("cd5", 0, b"_CD5", "Chasys Draw Image"),
+    ("cpt", 0, b"CPT7FILE", "Corel Photo-Paint"),
+    ("cpt", 0, b"CPT9FILE", "Corel Photo-Paint"),
+    ("kra", 38, b"application/x-krita", "Krita"),
+    ("ora", 38, b"image/openraster", "OpenRaster"),
+    ("", 0, b"gimp xcf", "eXperimental Computing Facility"),
+    ("psp pspimage", 0, b"Paint Shop Pro", "PaintShop Pro"),
+    ("clip", 0, b"CSFCHUNK", "Clip Studio Paint"),
+    ("pdn", 0, b"PDN3", "Paint.NET"),
+    ("pld", 0, b"Photo Line Doc", "PhotoLine Document"),
+];
+
+/// Pictures without a mark of their own: the ending names them, unless the file is a text.
+const IMAGE_ENDINGS: &[(&str, &str)] = &[
+    ("ecw", "Enhanced Compression Wavelet"),
+    ("jbg jbig bie", "Joint Bi-level Image Experts Group"),
+    ("wbmp", "Wireless Application Protocol Bitmap"),
+    ("sai", "PaintTool SAI"),
+    ("afphoto", "Affinity Photo"),
+    ("afdesign", "Affinity Designer"),
+];
+
+fn image_name(b: &[u8], ext: &str) -> Option<&'static str> {
+    if let Some((.., name)) = IMAGE_MARKS.iter().find(|(exts, at, mark, _)| (exts.is_empty() || one_of(exts, ext)) && b.get(*at..).is_some_and(|b| b.starts_with(mark))) {
+        return Some(name);
+    }
+    // HEIC and AVIF are boxes as in an MP4; the brands in the first one say which
+    if b.get(4..8) == Some(b"ftyp") {
+        let brands = b.get(8..(u32::from_be_bytes(four(b, 0)?) as usize).min(b.len()))?;
+        let has = |names: &[&[u8; 4]]| brands.chunks_exact(4).any(|c| names.iter().any(|n| c == *n));
+        return if has(&[b"avif", b"avis"]) {
+            Some("AV1 Image File Format")
+        } else if !has(&[b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avci"]) {
+            None
+        } else if one_of("heif heifs hif avci", ext) {
+            Some("High Efficiency Image File Format")
+        } else {
+            Some("High Efficiency Image Container")
+        };
+    }
+    match (ext, b) {
+        ("svg", _) => b.trim_ascii_start().strip_prefix(b"\xef\xbb\xbf").unwrap_or(b.trim_ascii_start()).starts_with(b"<").then_some("Scalable Vector Graphics"),
+        // (two letters alone would also be the start of a text: the four bytes after the size are empty)
+        (_, [b'B', b'M', _, _, _, _, 0, 0, 0, 0, ..]) => Some(if ext == "dib" { "Device-Independent Bitmap" } else { "Windows Bitmap" }),
+        ("cgm", [0, 0x20..=0x3f, ..]) => Some("Computer Graphics Metafile"),
+        ("tga" | "icb" | "vda" | "vst", [_, 0 | 1, 1..=3 | 9..=11, ..]) if matches!(b.get(16), Some(8 | 15 | 16 | 24 | 32)) => Some("Truevision TARGA"),
+        ("pbm" | "pgm" | "ppm" | "pnm" | "pam" | "pfm", [b'P', b'1'..=b'7' | b'F' | b'f', b'\t'..=b'\r' | b' ', ..]) => Some(match b[1] {
+            b'F' | b'f' => "Portable FloatMap",
+            b'7' => "Portable Arbitrary Map",
+            _ if ext == "pnm" => "Portable Any Map",
+            b'1' | b'4' => "Portable Bitmap",
+            b'2' | b'5' => "Portable Graymap",
+            _ => "Portable Pixmap",
+        }),
+        _ => IMAGE_ENDINGS.iter().find(|(exts, _)| one_of(exts, ext) && is_binary(b)).map(|(_, name)| *name),
+    }
+}
+
 // ---------------------------------------------------------------- raw photos
 
 /// Who makes the cameras that write this ending. Empty: several makers or other programs do too, and only the file can tell.
@@ -313,6 +514,8 @@ fn raw_brand(ext: &str) -> Option<&'static str> {
         "x3f" => "Sigma",
         "gpr" => "GoPro",
         "dng" | "cdng" | "raw" | "orf" | "ptx" | "dcs" | "drf" | "tif" => "",
+        "bay" => "Casio",
+        "rwz" => "Rawzor",
         _ => return None,
     })
 }
@@ -331,6 +534,10 @@ fn raw_photo<R: Read + Seek>(r: &mut R, len: u64, ext: &str, brand: &str) -> Opt
         "pxn" => head.starts_with(b"PXN\0"),
         "eip" => head.starts_with(b"PK\x03\x04"),
         "cap" => tiff || head.starts_with(b"IIIITwaR") || head.starts_with(b"MMMMRawT"),
+        // no mark is known, and nothing else is known to use the ending
+        "bay" => is_binary(&head),
+        // a packer for raw photos; Outlook's rules have the same ending
+        "rwz" => return head.starts_with(b"rawzor").then(|| brand.into()),
         // the Minolta RD-175 writes the sensor's bytes and nothing else, always as many
         "mdc" => len == 1_138_688,
         _ => tiff,
@@ -877,7 +1084,7 @@ fn mxf(b: &[u8]) -> Option<Name> {
 mod tests {
     use std::io::Cursor;
 
-    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, format_name_of, raw_brand, raw_photo};
+    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, format_name_of, image_name, is_image_ext, media_kind, raw_brand, raw_photo};
 
     fn name(bytes: &[u8]) -> Option<String> {
         format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, false)
@@ -1026,7 +1233,7 @@ mod tests {
         for (start, want) in [
             (&b".RMF\0\0\0\x12\0\x01MDPR\0\0VIDORV40\x02\x40DATA"[..], "RealVideo 9/10"), (b".RMF\0\0\0\x12\0\x01MDPR.ra\xfd\0\x05genrcookDATA", "Cook"),
             (b"NSVf\0\0\0\0\0\0\0\0NSVsVP61AAC ", "VP6"), (b"NSVsNONEMP3 \0\0\0\0", "MP3"), (b"\x84\x10\xff\xff\xff\xff\x1e\0\0\0\0\0\0\0\0\0", "RoQ"),
-            (b"RIFF\0\0\0\0AMV LIST", "AMV"), (b"\x8aMNG\r\n\x1a\n\0\0\0\x1cMHDR", "MNG"), (b"BBCD\0\0\0\0\x1c\0\0\0\0\0\0\0", "Dirac"),
+            (b"RIFF\0\0\0\0AMV LIST", "AMV"), (b"BBCD\0\0\0\0\x1c\0\0\0\0\0\0\0", "Dirac"),
             (b"\0\x81\x76\x0d\x0aVersion:Vivo/0.90", "Vivo"),
         ] {
             assert_eq!(name(start).as_deref(), Some(want));
@@ -1070,6 +1277,39 @@ mod tests {
             assert_eq!(photo(ext, file), None, "{ext}");
         }
         assert_eq!(raw_brand("jpg"), None);
+    }
+
+    #[test]
+    fn pictures_are_named_by_what_is_in_them() {
+        let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
+        for (ext, file, want) in [
+            ("jpg", &b"\xff\xd8\xff\xe0\0\x10JFIF"[..], Some("Joint Photographic Experts Group")),
+            ("jpg", b"\x89PNG\r\n\x1a\n", Some("Portable Network Graphics")),
+            ("tif", b"II\x2a\0\x08\0\0\0", Some("Tag Image File Format")),
+            ("heic", heic, Some("High Efficiency Image Container")),
+            ("heif", heic, Some("High Efficiency Image File Format")),
+            ("avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1avif", Some("AV1 Image File Format")),
+            ("heic", b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom", None),
+            ("svg", b"\xef\xbb\xbf<?xml version=\"1.0\"?>", Some("Scalable Vector Graphics")),
+            // the same first bytes: a cursor, and an uncompressed Targa
+            ("cur", b"\0\0\x02\0\x01\0", Some("Windows Cursor")),
+            ("tga", b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\0", Some("Truevision TARGA")),
+            // other files with a picture's ending: text, SID music, a disc image
+            ("jpg", b"BM\x36\0\0\0\0\0\0\0\x36", Some("Windows Bitmap")), ("jpg", b"", None), ("jpg", b"BMW and other notes", None), ("svg", b"not a drawing", None), ("ecw", b"plain text", None),
+            ("sid", b"PSID\0\x02", None), ("cdr", b"\0\0\0\0", None), ("ppm", b"Pixels", None),
+        ] {
+            assert_eq!(image_name(file, ext), want, "{ext}");
+        }
+    }
+
+    #[test]
+    fn every_ending_belongs_to_one_of_the_four_kinds() {
+        use MediaKind::{Audio, Image, RawImage, Video};
+        for (ext, kind) in [("jpg", Image), ("tif", Image), ("dng", RawImage), ("cr3", RawImage), ("ari", Video), ("ogv", Video), ("mp2", Audio), ("m4b", Audio)] {
+            assert_eq!(media_kind(ext), Some(kind), "{ext}");
+        }
+        assert_eq!(media_kind("txt"), None);
+        assert!(IMAGE_MARKS.iter().flat_map(|m| m.0.split(' ')).chain(IMAGE_ENDINGS.iter().flat_map(|m| m.0.split(' '))).all(|e| e.is_empty() || is_image_ext(e)));
     }
 
     #[test]
