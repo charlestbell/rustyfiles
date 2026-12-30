@@ -59,6 +59,11 @@ pub(crate) fn audio_info(path: &Path) -> Option<(AudioInfo, u64)> {
     audio(&mut f, len, path).map(|a| (a, len))
 }
 
+/// rf-win measures a picture again when Windows had no size for it. [`media_props`] has read all there is here.
+pub fn picture_size(_path: &Path) -> Option<(u32, u32)> {
+    None
+}
+
 /// Returns non-empty properties as (label, value), in rf-win's order.
 pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();

@@ -129,8 +129,10 @@ pub struct Preview {
     /// The listing was refreshed since the pane was last fed: the folder shown is measured again (`measured_again`).
     refreshed: bool,
     /// Media/document properties (duration, resolution, …) for the current target.
-    media: Option<(PathBuf, Vec<(&'static str, String)>)>,
+    media: Media,
     _media_task: Option<Task<()>>,
+    /// Says that the picture is being measured, if that takes long.
+    _measure_said: Option<Task<()>>,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
@@ -502,6 +504,33 @@ fn preview_properties(path: &Path) -> Vec<(&'static str, String)> {
 /// Types whose properties hold more than the file system knows (a length, a resolution, an author).
 fn is_rich(e: &Entry) -> bool {
     matches!(icons::category(e), Category::Image | Category::Video | Category::Audio | Category::Pdf | Category::Document | Category::Spreadsheet)
+        || is_picture(e)
+        || !e.is_dir() && MORE_PICTURES.contains(&&*e.ext.to_ascii_lowercase())
+}
+
+/// Pictures DirectLook doesn't open, but Windows can know the size of: Hasselblad, Kodak, Phase One and GoPro RAW files, and AVIF
+/// animations. We never measure these: we could only read the small preview inside a RAW file.
+const MORE_PICTURES: &[&str] = &["3fr", "fff", "dcr", "k25", "iiq", "eip", "gpr", "avifs"];
+
+/// The pictures DirectLook opens.
+fn is_picture(e: &Entry) -> bool {
+    !e.is_dir() && (icons::category(e) == Category::Image || crate::look::viewers::image::EXTENSIONS.contains(&&*e.ext.to_ascii_lowercase()))
+}
+
+/// How long a file stays selected before its picture is measured by us: with an arrow key held down, the files passed are not read.
+const MEASURE_REST: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long the measuring takes before the pane says so. Most pictures are quicker, and the line would only flicker.
+const MEASURE_SAID: std::time::Duration = std::time::Duration::from_millis(150);
+
+type Media = Option<(PathBuf, Vec<(&'static str, String)>)>;
+
+/// Puts `size` on the dimensions line of `path`, or takes the line away. Nothing when the details shown are another file's.
+fn set_dimensions(media: &mut Media, path: &Path, size: Option<String>) {
+    let Some((_, rows)) = media.as_mut().filter(|(p, _)| p == path) else { return };
+    rows.retain(|(label, _)| *label != "Boyutlar");
+    if let Some(size) = size {
+        rows.insert(0, ("Boyutlar", size));
+    }
 }
 
 fn category_for_ts(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>) -> Category {
@@ -963,6 +992,7 @@ impl Preview {
             refreshed: false,
             media: None,
             _media_task: None,
+            _measure_said: None,
             size_cancel: Default::default(),
             images,
             _task: None,
@@ -1477,17 +1507,7 @@ impl Preview {
         self.archive_copy = Some((path.clone(), real.clone()));
         // the length, the resolution and the like are read from the copy
         if is_rich(&e) {
-            let work = cx.background_spawn(async move { preview_properties(&real) });
-            let p = path.clone();
-            self._media_task = Some(cx.spawn(async move |this, cx| {
-                let props = work.await;
-                let _ = this.update(cx, |v, cx| {
-                    if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
-                        v.media = Some((p, props));
-                        cx.notify();
-                    }
-                });
-            }));
+            self.read_media(path.clone(), real, is_picture(&e), cx);
         }
         // (where Windows has a preview handler for the type, the pane now shows that instead of our player)
         if let Some((video, owner)) = play {
@@ -1495,6 +1515,45 @@ impl Preview {
                 self.player_start(video, owner, cx);
             }
         }
+    }
+
+    /// Reads the details of `path` from `real` (the file itself, or its copy out of an archive). A picture Windows has no size for is
+    /// then measured by us, after the rest is shown. Another target drops the task, and with it what was still to come.
+    fn read_media(&mut self, path: PathBuf, real: PathBuf, picture: bool, cx: &mut Context<Self>) {
+        self._media_task = Some(cx.spawn(async move |this, cx| {
+            let from = real.clone();
+            let props = cx.background_spawn(async move { preview_properties(&from) }).await;
+            let measure = picture && !props.iter().any(|(label, _)| *label == "Boyutlar");
+            let shown = this.update(cx, |v, cx| {
+                let current = v.target.as_ref().is_some_and(|(tp, _)| *tp == path);
+                if current {
+                    v.media = Some((path.clone(), props));
+                    cx.notify();
+                }
+                current
+            });
+            if !measure || !shown.unwrap_or(false) {
+                return;
+            }
+            cx.background_executor().timer(MEASURE_REST).await;
+            let work = cx.background_spawn(async move { rf_win::props::picture_size(&real) });
+            let _ = this.update(cx, |v, cx| {
+                let path = path.clone();
+                v._measure_said = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(MEASURE_SAID).await;
+                    let _ = this.update(cx, |v, cx| {
+                        set_dimensions(&mut v.media, &path, Some(t!("Hesaplanıyor…").to_string()));
+                        cx.notify();
+                    });
+                }));
+            });
+            let size = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v._measure_said = None;
+                set_dimensions(&mut v.media, &path, size.map(|(w, h)| format!("{w} × {h}")));
+                cx.notify();
+            });
+        }));
     }
 
     fn effective_category(&self, path: &Path, e: &Entry) -> Category {
@@ -2214,6 +2273,7 @@ impl Preview {
         self.spans = None;
         self.media = None;
         self._media_task = None;
+        self._measure_said = None;
         self.extra = None;
         self._extra_task = None;
         self.contents_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2342,18 +2402,7 @@ impl Preview {
         if let Some((path, e)) = &self.target {
             // (an item inside an archive: from its copy, in `copy_arrived`)
             if is_rich(e) && !e.is_dir() && !e.is_cloud_placeholder() && !in_archive {
-                let p = path.clone();
-                let p2 = path.clone();
-                let work = cx.background_spawn(async move { preview_properties(&p2) });
-                self._media_task = Some(cx.spawn(async move |this, cx| {
-                    let props = work.await;
-                    let _ = this.update(cx, |v, cx| {
-                        if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
-                            v.media = Some((p, props));
-                            cx.notify();
-                        }
-                    });
-                }));
+                self.read_media(path.clone(), path.clone(), is_picture(e), cx);
             }
         }
         self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3616,6 +3665,41 @@ mod tests {
         assert!(!super::own_pdf_for(true, &entry("a.docx")));
         let cloud = rf_core::Entry { attrs: 0x0040_0000, ..entry("a.pdf") };
         assert!(cloud.is_cloud_placeholder() && !super::own_pdf_for(true, &cloud));
+    }
+
+    #[test]
+    fn a_camera_raw_file_has_its_details_read() {
+        let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 4096, 0, 0, 0);
+        for name in ["a.RAF", "a.rw2", "a.nrw", "a.orf", "a.pef", "a.srw", "a.CR3", "a.dds", "a.svgz"] {
+            assert!(super::is_rich(&entry(name)) && super::is_picture(&entry(name)), "{name}");
+        }
+        for name in ["a.3FR", "a.fff", "a.dcr", "a.k25", "a.iiq", "a.eip", "a.gpr", "a.avifs"] {
+            assert!(super::is_rich(&entry(name)) && !super::is_picture(&entry(name)), "{name}: read, but never measured by us");
+        }
+        assert!(!super::is_picture(&entry("a.mp4")));
+    }
+
+    #[test]
+    fn files_that_are_not_pictures_have_no_picture_details_read() {
+        for name in ["a.rs", "a.epub", "a.stl", "a.ai", "a.gcode", "a.afphoto", "a.ttf"] {
+            let entry = rf_core::Entry::new(name, rf_core::EntryKind::File, 4096, 0, 0, 0);
+            assert!(!super::is_rich(&entry) && !super::is_picture(&entry), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_size_that_arrives_late_never_lands_on_the_next_file() {
+        let file = |name: &str| (Path::new(name).to_path_buf(), vec![("Renk uzayı", "sRGB".to_string())]);
+        let mut media = Some(file("next.svg"));
+        super::set_dimensions(&mut media, Path::new("earlier.svg"), Some("300 × 200".into()));
+        assert_eq!(media, Some(file("next.svg")));
+        // the other details are there first; then "Calculating…" gives way to the size, or goes away without one
+        super::set_dimensions(&mut media, Path::new("next.svg"), Some("Hesaplanıyor…".into()));
+        super::set_dimensions(&mut media, Path::new("next.svg"), Some("30 × 20".into()));
+        let rows = |media: &super::Media| media.as_ref().unwrap().1.clone();
+        assert_eq!(rows(&media), [("Boyutlar", "30 × 20".to_string()), ("Renk uzayı", "sRGB".to_string())]);
+        super::set_dimensions(&mut media, Path::new("next.svg"), None);
+        assert_eq!(media, Some(file("next.svg")));
     }
 
     #[test]

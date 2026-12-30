@@ -199,6 +199,26 @@ fn usable_photo_value(key: &PROPERTYKEY, value: &str) -> bool {
         .iter().any(|s| value.eq_ignore_ascii_case(s))
 }
 
+/// The two sides in a dimensions text ("4032 x 3024"; Windows puts invisible direction marks around them).
+fn sides(text: &str) -> Option<(u32, u32)> {
+    let mut sides = text.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(str::parse::<u32>);
+    match (sides.next(), sides.next(), sides.next()) {
+        (Some(Ok(w)), Some(Ok(h)), None) => Some((w, h)),
+        _ => None,
+    }
+}
+
+/// The size of a picture that [`media_props`] gave none for: Windows knows no size of an SVG, a DDS or an EXR, but we can read it.
+/// `None` where only a picture inside the file could be measured (a design file's preview, a camera's RAW Windows can't read): its
+/// size isn't the file's. Can take long (an SVG is read whole): off the UI thread.
+pub fn picture_size(path: &Path) -> Option<(u32, u32)> {
+    let ext = rf_convert::ext_of(path);
+    if rf_convert::is_camera_raw(&ext) || crate::design::is_design_ext(&ext) || crate::drives::is_network_path(path) {
+        return None;
+    }
+    crate::look::decode::dimensions(path).filter(|(w, h)| *w > 0 && *h > 0)
+}
+
 /// Returns non-empty properties as (label, value).
 pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     ensure_com();
@@ -207,11 +227,18 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     let store: Option<IPropertyStore> =
         unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) }.ok();
     let ext = rf_convert::ext_of(path);
-    let source = source::read(path, &ext).unwrap_or_default();
+    let mut source = source::read(path, &ext).unwrap_or_default();
     let raw = raw_fields(path, &ext);
     let property = |key: &PROPERTYKEY| raw.as_ref().and_then(|data| camera_name(data, key).or_else(|| exposure(data, key)))
         .filter(|v| usable_photo_value(key, v))
         .or_else(|| display(store.as_ref()?, key).filter(|v| usable_photo_value(key, v)));
+    // An old Canon keeps its RAW in a .tif that starts with a thumbnail, which looks like the picture to our reader. Windows knows it.
+    if matches!(ext.as_str(), "tif" | "tiff")
+        && let (Some(ours), Some(theirs)) = (source.dimensions, property(&PKEY_Image_Dimensions).as_deref().and_then(sides))
+        && theirs.0.max(theirs.1) > ours.0.max(ours.1)
+    {
+        source = source::Source { dimensions: Some(theirs), ..Default::default() };
+    }
     let mut out = Vec::new();
     for (label, key) in wanted() {
         if key == PKEY_Image_Dimensions {
@@ -219,7 +246,8 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
                 out.push((label, format!("{w} × {h}")));
                 continue;
             }
-            if ext == "dng" { continue; }
+            // Windows gives the size of the thumbnail in these: no size is better than a wrong one.
+            if matches!(ext.as_str(), "dng" | "mef" | "iiq") { continue; }
         }
         // Shell bit counts can describe a decoded buffer or a RAW thumbnail.
         if key == PKEY_Image_BitDepth && (rf_convert::is_picture(&ext) || matches!(ext.as_str(), "psb" | "apng" | "hif")) {
@@ -426,6 +454,41 @@ mod tests {
         let txt = dir.join("a.txt");
         std::fs::write(&txt, b"x").unwrap();
         assert_eq!(editable(&txt), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_windows_has_no_size_for_are_measured_by_us() {
+        let dir = std::env::temp_dir().join(format!("rf-picture-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            super::picture_size(&path)
+        };
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"/>"#;
+        assert_eq!(size("a.svg", svg), Some((300, 200)));
+        assert_eq!(size("a.ppm", b"P6 2 1 255 abcdef"), Some((2, 1)));
+        // a RAW without a size from Windows has only its preview to measure
+        assert_eq!(size("a.x3f", b"P6 2 1 255 abcdef"), None);
+        assert_eq!(size("a.eps", b"P6 2 1 255 abcdef"), None);
+        assert_eq!(size("a.dds", b"not a picture"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_thumbnail_of_a_medium_format_raw_is_not_given_as_its_size() {
+        let dir = std::env::temp_dir().join(format!("rf-raw-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("a.tif");
+        image::RgbImage::from_pixel(8, 6, image::Rgb([200, 80, 20])).save(&tif).unwrap();
+        let has_size = |path: &std::path::Path| super::media_props(path).iter().any(|(l, _)| *l == "Boyutlar");
+        assert!(has_size(&tif));
+        for ext in ["mef", "iiq"] {
+            let raw = dir.join(format!("a.{ext}"));
+            std::fs::copy(&tif, &raw).unwrap();
+            assert!(!has_size(&raw), "{ext}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
