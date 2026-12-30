@@ -6,7 +6,8 @@
 //! is not known here is shown as the four letters the file has.
 //!
 //! A camera's raw photo is named after its maker ("Canon RAW"), a .dng "Digital Negative", and an ordinary picture by what the
-//! letters of its format stand for ("Portable Network Graphics"). A game's texture says how its pixels are packed ("BC7 (sRGB)").
+//! letters of its format stand for ("Portable Network Graphics"). A game's texture says how its pixels are packed ("BC7 (sRGB)"),
+//! and so does a film's OpenEXR ("OpenEXR (DWAA, half float)").
 
 #![forbid(unsafe_code)]
 
@@ -41,7 +42,9 @@ pub fn format_name(path: &Path) -> Option<String> {
     }
     if is_image_ext(&ext) {
         let b = start(&mut f, 4096)?;
-        return texture_format(&b).or_else(|| image_name(&b, &ext).map(str::to_string));
+        return texture_format(&b)
+            .or_else(|| open_exr(&start(&mut f, 1 << 16)?))
+            .or_else(|| tiff_name(&mut f, &b, &ext).or_else(|| image_name(&b, &ext)).map(str::to_string));
     }
     format_name_of(&mut f, len, is_sound_ext(&ext))
 }
@@ -321,6 +324,7 @@ fn is_image_ext(ext: &str) -> bool {
         "jpg jpeg jpe jfif jfi jif jps mpo jls jxs jp2 jpg2 j2k jpf jpx jpm j2c jpc jph jhc mj2 jxl jxr wdp hdp png apng pns gif webp heic heics heif heifs hif avci avif avifs",
         "tif tiff bmp dib ico cur ani psd psb pdd svg svgz eps ai cdr wmf emf wmz emz cgm odg hvif tvg qoi bpg flif mng jng pgf icns dds ktx ktx2 pvr vtf astc basis pkm crn blp",
         "pbm pgm ppm pnm pam pfm pcx dcx tga icb vda vst iff ilbm lbm ham pct pict pic sgi rgb rgba bw ras sun xbm xpm xwd wbmp fli flc ff miff nrrd cal",
+        "czi nd2 oib oif svs ndpi mrxs vsi dicom nii mha xisf nitf ntf procreate sketch sai2 indd xd aseprite ase tx sxr rla",
         "exr hdr rgbe dpx cin fits fit fts dcm ecw sid jbg jbig bie jb2 jbig2 djvu djv fpx pcd sct cd5 cpt kra ora xcf psp pspimage clip sai pdn pld afphoto afdesign",
     ]
     .iter()
@@ -342,6 +346,7 @@ fn is_binary(b: &[u8]) -> bool {
 const IMAGE_MARKS: &[(&str, usize, &[u8], &str)] = &[
     ("jfif jfi jif", 0, b"\xff\xd8\xff", "JPEG File Interchange Format"),
     ("jps", 0, b"\xff\xd8\xff", "JPEG Stereo"),
+    ("mrxs", 0, b"\xff\xd8\xff", "MIRAX"),
     ("mpo", 0, b"\xff\xd8\xff", "Multi-Picture Format"),
     ("", 0, b"\xff\xd8\xff\xf7", "JPEG-LS"),
     ("", 0, b"\xff\xd8\xff", "Joint Photographic Experts Group"),
@@ -408,6 +413,7 @@ const IMAGE_MARKS: &[(&str, usize, &[u8], &str)] = &[
     ("", 8, b"ILBM", "InterLeaved BitMap"),
     ("", 8, b"PBM ", "InterLeaved BitMap"),
     ("ilbm lbm ham", 0, b"FORM", "InterLeaved BitMap"),
+    ("iff", 0, b"FOR4", "Maya IFF"),
     ("iff", 0, b"FORM", "Interchange File Format"),
     ("pct pict pic", 522, b"\0\x11\x02\xff", "QuickDraw Picture"),
     ("pct pict pic", 522, b"\x11\x01", "QuickDraw Picture"),
@@ -431,7 +437,25 @@ const IMAGE_MARKS: &[(&str, usize, &[u8], &str)] = &[
     ("cin", 0, b"\x80\x2a\x5f\xd7", "Cineon Image File Format"),
     ("cin", 0, b"\xd7\x5f\x2a\x80", "Cineon Image File Format"),
     ("fits fit fts", 0, b"SIMPLE  =", "Flexible Image Transport System"),
-    ("dcm", 128, b"DICM", "Digital Imaging and Communications in Medicine"),
+    ("czi", 0, b"ZISRAWFILE", "Zeiss CZI"),
+    ("nd2", 0, b"\xda\xce\xbe\x0a", "Nikon NIS-Elements"),
+    ("oib", 0, b"\xd0\xcf\x11\xe0", "Olympus FluoView"),
+    ("oif", 0, b"\xff\xfe[\0", "Olympus FluoView"),
+    ("nii", 344, b"n+1\0", "Neuroimaging Informatics Technology Initiative"),
+    ("nii", 4, b"n+2\0", "Neuroimaging Informatics Technology Initiative"),
+    ("mha", 0, b"ObjectType", "MetaImage"),
+    ("mha", 0, b"NDims", "MetaImage"),
+    ("xisf", 0, b"XISF0100", "Extensible Image Serialization Format"),
+    ("nitf ntf", 0, b"NITF", "National Imagery Transmission Format"),
+    ("nitf ntf", 0, b"NSIF", "National Imagery Transmission Format"),
+    ("procreate", 0, b"PK\x03\x04", "Procreate"),
+    ("sketch", 0, b"PK\x03\x04", "Sketch"),
+    ("xd", 0, b"PK\x03\x04", "Adobe XD"),
+    ("sai2", 0, b"SAI-CANVAS", "PaintTool SAI"),
+    ("indd", 0, b"\x06\x06\xed\xf5\xd8\x1d\x46\xe5", "Adobe InDesign"),
+    ("aseprite ase", 4, b"\xe0\xa5", "Aseprite"),
+    ("rla", 26, b"\xff\xfe", "Wavefront RLA"),
+    ("dcm dicom", 128, b"DICM", "Digital Imaging and Communications in Medicine"),
     ("sid", 0, b"msid", "Multiresolution Seamless Image Database"),
     ("jb2 jbig2", 0, b"\x97JB2", "Joint Bi-level Image Experts Group 2"),
     ("djvu djv", 0, b"AT&TFORM", "DjVu"),
@@ -494,6 +518,60 @@ fn image_name(b: &[u8], ext: &str) -> Option<&'static str> {
         }),
         _ => IMAGE_ENDINGS.iter().find(|(exts, _)| one_of(exts, ext) && is_binary(b)).map(|(_, name)| *name),
     }
+}
+
+/// The pictures that are a TIFF inside and still something of their own: a microscope's slides, and a map (which has the tag of the
+/// GeoTIFF standard for its place on the earth).
+fn tiff_name<R: Read + Seek>(r: &mut R, b: &[u8], ext: &str) -> Option<&'static str> {
+    matches!(b, [b'I', b'I', 0x2A | 0x2B, 0, ..] | [b'M', b'M', 0, 0x2A | 0x2B, ..]).then_some(())?;
+    match ext {
+        "svs" => Some("Aperio SVS"),
+        "ndpi" => Some("Hamamatsu NDPI"),
+        "vsi" => Some("CellSens VSI"),
+        // (the tags of the 64-bit kind, 2B, are not read here)
+        _ if b[2..4].contains(&0x2A) => tiff_find(r, |tag| tag == 34735).map(|_| "GeoTIFF"),
+        _ => None,
+    }
+}
+
+/// In the order of OpenEXR's own numbers.
+const EXR_COMPRESSIONS: [&str; 14] = ["uncompressed", "RLE", "ZIPS", "ZIP", "PIZ", "PXR24", "B44", "B44A", "DWAA", "DWAB", "HTJ2K", "HTJ2K", "LJ2K", "ZSTD"];
+
+/// How an OpenEXR file is compressed and what its numbers are, from the header of its first part. `None`: no such file, or not
+/// all of that is known here.
+fn open_exr(b: &[u8]) -> Option<String> {
+    b.starts_with(b"\x76\x2f\x31\x01").then_some(())?;
+    // a text up to its zero, and what comes after
+    let text = |at: usize| {
+        let len = b.get(at..)?.iter().position(|&c| c == 0)?;
+        Some((&b[at..at + len], at + len + 1)).filter(|(text, _)| !text.is_empty())
+    };
+    let (mut at, mut packed, mut depth) = (8, None, None);
+    while packed.is_none() || depth.is_none() {
+        // an attribute: name, type, size, data
+        let (name, next) = text(at)?;
+        let size = text(next)?.1;
+        let data = size + 4;
+        match name {
+            b"compression" => packed = Some(EXR_COMPRESSIONS.get(*b.get(data)? as usize)?),
+            b"channels" => {
+                let (mut channel, mut kinds) = (data, Vec::new());
+                while let Some((_, kind)) = text(channel) {
+                    kinds.push(le32(b, kind)?);
+                    channel = kind + 16;
+                }
+                depth = Some(match kinds.first().filter(|k| kinds.iter().all(|other| other == *k)) {
+                    Some(0) => ", 32-bit integer",
+                    Some(1) => ", half float",
+                    Some(2) => ", 32-bit float",
+                    _ => "",
+                });
+            }
+            _ => {}
+        }
+        at = data.checked_add(le32(b, size)? as usize)?;
+    }
+    Some(format!("OpenEXR ({}{})", packed?, depth?))
 }
 
 // ---------------------------------------------------------------- game textures
@@ -1200,7 +1278,7 @@ fn mxf(b: &[u8]) -> Option<Name> {
 mod tests {
     use std::io::Cursor;
 
-    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, format_name_of, image_name, is_image_ext, media_kind, raw_brand, raw_photo, texture_format};
+    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, format_name_of, image_name, is_image_ext, media_kind, open_exr, raw_brand, raw_photo, texture_format, tiff_name};
 
     fn name(bytes: &[u8]) -> Option<String> {
         format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, false)
@@ -1410,11 +1488,39 @@ mod tests {
             // the same first bytes: a cursor, and an uncompressed Targa
             ("cur", b"\0\0\x02\0\x01\0", Some("Windows Cursor")),
             ("tga", b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\0", Some("Truevision TARGA")),
+            ("iff", b"FOR4\0\0\0\x20CIMG", Some("Maya IFF")), ("ntf", b"NITF02.10", Some("National Imagery Transmission Format")), ("mrxs", b"\xff\xd8\xff\xe0", Some("MIRAX")),
+            ("ase", b"\0\x02\0\0\xe0\xa5", Some("Aseprite")), ("ase", b"ASEF\0\x01\0\0", None), ("ntf", b"\x1a\0\0\x04", None), ("sketch", b"some text", None),
             // other files with a picture's ending: text, SID music, a disc image
             ("jpg", b"BM\x36\0\0\0\0\0\0\0\x36", Some("Windows Bitmap")), ("jpg", b"", None), ("jpg", b"BMW and other notes", None), ("svg", b"not a drawing", None), ("ecw", b"plain text", None),
             ("sid", b"PSID\0\x02", None), ("cdr", b"\0\0\0\0", None), ("ppm", b"Pixels", None),
         ] {
             assert_eq!(image_name(file, ext), want, "{ext}");
+        }
+    }
+
+    #[test]
+    fn a_tiff_says_when_it_is_a_map_or_a_slide() {
+        let tiff = |tag: u16| [&b"II\x2a\0\x08\0\0\0\x01\0"[..], &tag.to_le_bytes(), &[3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+        for (ext, file, want) in [("tif", tiff(34735), Some("GeoTIFF")), ("tif", tiff(256), None), ("svs", tiff(256), Some("Aperio SVS")), ("svs", b"text".to_vec(), None)] {
+            assert_eq!(tiff_name(&mut Cursor::new(&file), &file, ext), want, "{ext}");
+        }
+    }
+
+    #[test]
+    fn an_openexr_file_says_how_it_is_compressed() {
+        let attribute = |name: &str, data: &[u8]| [name.as_bytes(), b"\0kind\0", &(data.len() as u32).to_le_bytes(), data].concat();
+        let file = |compression: u8, kinds: &[u8]| {
+            let mut channels: Vec<u8> = kinds.iter().flat_map(|&k| [&[b'R', 0, k][..], &[0; 15]].concat()).collect();
+            channels.push(0);
+            [&b"\x76\x2f\x31\x01\x02\0\0\0"[..], &attribute("artist", b"somebody"), &attribute("channels", &channels), &attribute("compression", &[compression]), &[0]].concat()
+        };
+        assert_eq!(open_exr(&file(8, &[1, 1, 1])).as_deref(), Some("OpenEXR (DWAA, half float)"));
+        assert_eq!(open_exr(&file(3, &[2])).as_deref(), Some("OpenEXR (ZIP, 32-bit float)"));
+        assert_eq!(open_exr(&file(0, &[1, 2])).as_deref(), Some("OpenEXR (uncompressed)"), "two kinds of numbers");
+        assert_eq!(open_exr(&file(99, &[1])), None, "a compression from later on");
+        let whole = file(4, &[1]);
+        for cut in 0..whole.len() - 2 {
+            assert_eq!(open_exr(&whole[..cut]), None, "cut off at {cut}");
         }
     }
 
