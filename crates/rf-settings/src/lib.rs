@@ -1523,6 +1523,11 @@ pub struct Settings {
     /// Which kinds of file get that line. All on: the switch above decides for them together.
     #[serde(skip_serializing_if = "is_true")]
     pub preview_format_video: bool,
+    /// The sound and the subtitles of a video, under its codec (discussions 8889 and 1897). Nothing while the video switch is off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub preview_format_video_sound: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub preview_format_subtitles: bool,
     #[serde(skip_serializing_if = "is_true")]
     pub preview_format_image: bool,
     #[serde(skip_serializing_if = "is_true")]
@@ -3524,6 +3529,8 @@ impl Default for Settings {
             preview_details: true,
             preview_media_format: false,
             preview_format_video: true,
+            preview_format_video_sound: true,
+            preview_format_subtitles: true,
             preview_format_image: true,
             preview_format_raw: true,
             preview_format_audio: true,
@@ -5004,9 +5011,10 @@ mod preview_prefetch_tests {
     }
 
     #[test]
-    fn every_kind_of_file_gets_its_format_in_a_file_from_before_the_four_switches() {
+    fn every_kind_of_file_gets_its_format_in_a_file_from_before_its_switches() {
         let old: Settings = toml::from_str("preview_media_format = true").unwrap();
-        assert!(old.preview_format_video && old.preview_format_image && old.preview_format_raw && old.preview_format_audio);
+        assert!(old.preview_format_video && old.preview_format_video_sound && old.preview_format_subtitles);
+        assert!(old.preview_format_image && old.preview_format_raw && old.preview_format_audio);
     }
 }
 

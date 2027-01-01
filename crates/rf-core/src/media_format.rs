@@ -2,8 +2,8 @@
 //!
 //! The extension names the box and not what is in it: an .mp4 can hold H.264, HEVC or AV1, a .mov can hold ProRes, and an .m4a
 //! can hold AAC or lossless ALAC. Only headers are read: MP4 / MOV, Matroska / WebM, AVI, WMV / WMA (ASF), FLV, MPEG transport and
-//! program streams, MXF, Ogg, R3D, RealMedia, NSV, DV and a few old ones. A file with a picture gives its video codec. A name that
-//! is not known here is shown as the four letters the file has.
+//! program streams, MXF, Ogg, R3D, RealMedia, NSV, DV and a few old ones. A file with a picture gives its video codec, and with it
+//! its sound and subtitle tracks (discussions 8889 and 1897). A name that is not known here is shown as the four letters the file has.
 //!
 //! A camera's raw photo is named after its maker ("Canon RAW"), a .dng "Digital Negative", and an ordinary picture by what the
 //! letters of its format stand for ("Portable Network Graphics"). A game's texture says how its pixels are packed ("BC7 (sRGB)"),
@@ -25,28 +25,49 @@ const HEAD: usize = 1 << 20;
 /// A track's description is far smaller than this; a broken length must not ask for more.
 const ENTRY_MAX: u64 = 4096;
 
-/// The codec's name; `None` for a file not read here, or one whose extension already is the format (MP3, FLAC, WAV).
-pub fn format_name(path: &Path) -> Option<String> {
+/// What the Format line says of a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Format {
+    pub name: String,
+    /// The sound and the subtitles that go with a picture, in the file's order. Empty for every other kind of file.
+    pub sounds: Vec<Track>,
+    pub subtitles: Vec<Track>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Track {
+    pub codec: Cow<'static, str>,
+    pub channels: Option<u16>,
+    /// The code in the file ("eng", "pt-BR"); `None` where it says nothing.
+    pub language: Option<String>,
+    /// Subtitles meant to be shown even to somebody who understands the sound.
+    pub forced: bool,
+}
+
+/// The format; `None` for a file not read here, or one whose extension already is the format (MP3, FLAC, WAV).
+pub fn format(path: &Path) -> Option<Format> {
+    let only = |name: String| Format { name, ..Default::default() };
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     // bare pictures without any header: the name is all there is to go by
     if ext == "yuv" && len > 0 {
-        return Some("Uncompressed YUV".into());
+        return Some(only("Uncompressed YUV".into()));
     }
     if let Some(brand) = raw_brand(&ext) {
         let raw = raw_photo(&mut f, len, &ext, brand);
         if raw.is_some() || !is_image_ext(&ext) {
-            return raw;
+            return raw.map(only);
         }
     }
     if is_image_ext(&ext) {
         let b = start(&mut f, 4096)?;
         return texture_format(&b)
             .or_else(|| open_exr(&start(&mut f, 1 << 16)?))
-            .or_else(|| tiff_name(&mut f, &b, &ext).or_else(|| image_name(&b, &ext)).map(str::to_string));
+            .or_else(|| tiff_name(&mut f, &b, &ext).or_else(|| image_name(&b, &ext)).map(str::to_string))
+            .map(only);
     }
-    format_name_of(&mut f, len, is_sound_ext(&ext))
+    format_of(&mut f, len, is_sound_ext(&ext))
 }
 
 /// The four kinds that Settings turns on and off one by one.
@@ -88,8 +109,8 @@ fn is_sound_ext(ext: &str) -> bool {
     matches!(ext, "m4a" | "m4b" | "m4p" | "f4a" | "f4b" | "mka" | "wma" | "ogg" | "oga" | "opus")
 }
 
-/// [`format_name`] from any reader of `len` bytes. `sound`: the file is named as a sound file.
-pub fn format_name_of<R: Read + Seek>(r: &mut R, len: u64, sound: bool) -> Option<String> {
+/// [`format`] from any reader of `len` bytes. `sound`: the file is named as a sound file.
+pub fn format_of<R: Read + Seek>(r: &mut R, len: u64, sound: bool) -> Option<Format> {
     let mut head = [0u8; 16];
     read_at(r, 0, &mut head)?;
     let mut found = Found::default();
@@ -112,26 +133,27 @@ pub fn format_name_of<R: Read + Seek>(r: &mut R, len: u64, sound: bool) -> Optio
         [_, _, _, _, k @ ..] if ISO_FIRST.iter().any(|b| k.starts_with(*b)) => iso(r, len, &mut found)?,
         _ => {
             let b = start(r, HEAD)?;
-            match transport_stream(&b) {
-                Some(name) => found.video(name),
+            match transport_stream(&b, &mut found) {
+                Some(()) => {}
                 None if is_mp2(&b) => found.sound("MP2".into()),
                 None => found.video(dv(&b).or_else(|| raw_stream(&b))?.into()),
             }
         }
     }
-    found.pick(sound).map(Cow::into_owned)
+    found.pick(sound)
 }
 
 /// The boxes an MP4 or MOV file starts with.
 const ISO_FIRST: [&[u8]; 8] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid"];
 
-/// The first track of each kind.
+/// The first picture, and every track of sound and subtitles.
 #[derive(Default)]
 struct Found {
     video: Option<Name>,
     /// A track of JPEG or PNG pictures: the video of an old camera, or only the chapter pictures beside the real one.
     stills: Option<Name>,
-    sound: Option<Name>,
+    sounds: Vec<Track>,
+    subtitles: Vec<Track>,
 }
 
 impl Found {
@@ -141,13 +163,23 @@ impl Found {
     }
 
     fn sound(&mut self, name: Name) {
-        self.sound.get_or_insert(name);
+        self.sounds.push(Track { codec: name, ..Default::default() });
     }
 
-    fn pick(self, sound: bool) -> Option<Name> {
-        let picture = self.video.or(self.stills);
-        if sound { self.sound.or(picture) } else { picture.or(self.sound) }
+    fn pick(self, sound: bool) -> Option<Format> {
+        let first = self.sounds.first().map(|t| t.codec.clone());
+        match self.video.or(self.stills) {
+            Some(picture) if !sound || first.is_none() => Some(Format { name: picture.into_owned(), sounds: self.sounds, subtitles: self.subtitles }),
+            _ => first.map(|name| Format { name: name.into_owned(), ..Default::default() }),
+        }
     }
+}
+
+/// A language code as files write it; "und" and the like say that nobody knows.
+fn language(code: &[u8]) -> Option<String> {
+    let code = std::str::from_utf8(code).ok()?.trim_end_matches('\0');
+    let known = code.len() >= 2 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !matches!(code, "und" | "mis" | "zxx" | "qaa");
+    known.then(|| code.to_string())
 }
 
 /// Up to `max` bytes from the start of the file.
@@ -280,6 +312,7 @@ fn sound_name(code: [u8; 4]) -> Option<Name> {
         b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => "DTS",
         b"mlpa" => "TrueHD",
         b"samr" | b"sawb" => "AMR",
+        b"spex" => "Speex",
         b"twos" | b"sowt" | b"lpcm" | b"ipcm" | b"fpcm" | b"in24" | b"in32" | b"fl32" | b"fl64" | b"raw " | b"NONE" => "PCM",
         b"alaw" | b"ulaw" => "G.711",
         b"ima4" => "ADPCM",
@@ -827,19 +860,77 @@ fn iso_track<R: Read + Seek>(r: &mut R, start: u64, end: u64, found: &mut Found)
             },
             _ => video_name(code)?,
         }),
-        b"soun" => found.sound(match &code {
-            b"mp4a" => match object_type(&entry) {
-                Some(0x69 | 0x6B) => "MP3".into(),
-                Some(0xA5) => "AC-3".into(),
-                Some(0xA6) => "E-AC-3".into(),
-                Some(0xA9) => "DTS".into(),
-                _ => "AAC".into(),
-            },
-            _ => sound_name(code)?,
-        }),
+        b"soun" => {
+            let codec = match &code {
+                b"mp4a" => match object_type(&entry) {
+                    Some(0x69 | 0x6B) => "MP3".into(),
+                    Some(0xA5) => "AC-3".into(),
+                    Some(0xA6) => "E-AC-3".into(),
+                    Some(0xA9) => "DTS".into(),
+                    Some(0xE1) => "QCELP".into(),
+                    _ => "AAC".into(),
+                },
+                _ => sound_name(code)?,
+            };
+            found.sounds.push(Track { codec, channels: iso_channels(&entry), language: iso_language(r, mdia, mdia_end), forced: false });
+        }
+        // (a "text" track of any other kind is mostly the titles of chapters)
+        b"sbtl" | b"subt" | b"clcp" | b"text" if &handler != b"text" || &code == b"tx3g" => {
+            let codec = match &code {
+                b"tx3g" | b"text" => "Timed Text".into(),
+                b"wvtt" => "WebVTT".into(),
+                b"stpp" => "TTML".into(),
+                b"c608" => "CEA-608".into(),
+                b"c708" => "CEA-708".into(),
+                b"mp4s" => "VobSub".into(),
+                _ => letters(code)?,
+            };
+            found.subtitles.push(Track { codec, language: iso_language(r, mdia, mdia_end), ..Default::default() });
+        }
         _ => {}
     }
     Some(())
+}
+
+/// `elng` holds the whole code ("pt-BR"); `mdhd`, which every track has, three letters of five bits each.
+fn iso_language<R: Read + Seek>(r: &mut R, mdia: u64, end: u64) -> Option<String> {
+    if let Some((at, to)) = find_iso_box(r, mdia, end, b"elng") {
+        return language(bytes_at(r, at, to)?.get(4..)?);
+    }
+    let (at, to) = find_iso_box(r, mdia, end, b"mdhd")?;
+    let b = bytes_at(r, at, to)?;
+    let at = if *b.first()? == 1 { 32 } else { 20 };
+    let packed = u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]);
+    // (QuickTime's own numbers for languages are below 0x400)
+    (packed >= 0x400).then(|| [10, 5, 0].map(|shift| (packed >> shift & 31) as u8 + 0x60)).and_then(|code| language(&code))
+}
+
+/// The sound entry's own count is 2 in many files of more or fewer channels: Dolby's box and AAC's settings know better.
+fn iso_channels(entry: &[u8]) -> Option<u16> {
+    // a phone's codecs for speech have one
+    if matches!(entry.get(4..8)?, b"samr" | b"sawb") || object_type(entry) == Some(0xE1) {
+        return Some(1);
+    }
+    // the second version of QuickTime's entry always says 3 there, and has the count further on
+    if entry.get(16..18)? == [0, 2] {
+        return u16::try_from(u32::from_be_bytes(four(entry, 48)?)).ok();
+    }
+    let dolby = |acmod: u8, lfe: u8| [2, 1, 2, 3, 3, 4, 4, 5][usize::from(acmod & 7)] + u16::from(lfe & 1);
+    if let Some(b) = find(entry, b"dac3").and_then(|at| entry.get(at + 4..at + 7)) {
+        return Some(dolby(b[1] >> 3, b[1] >> 2));
+    }
+    if let Some(b) = find(entry, b"dec3").and_then(|at| entry.get(at + 4..at + 9)) {
+        return Some(dolby(b[3] >> 1, b[3]));
+    }
+    // AAC: five bits of kind, four of sample rate, four of channels (0, and the rare long forms, leave it to the entry)
+    let aac = find(entry, b"esds").and_then(|at| {
+        let b = entry.get(at + 8..)?;
+        let tail = b.get(b.windows(2).position(|w| w[0] == 5 && matches!(w[1], 2..=64 | 0x80))?..)?;
+        let b = &tail[1 + tail[1..].iter().take_while(|b| **b == 0x80).count() + 1..];
+        let (kind, rate) = (b.first()? >> 3, (b[0] & 7) << 1 | b.get(1)? >> 7);
+        (kind != 31 && rate != 15).then(|| [0, 1, 2, 3, 4, 5, 6, 8].get(usize::from(b[1] >> 3 & 15)).copied())?
+    });
+    aac.filter(|n| *n > 0).or_else(|| Some(u16::from_be_bytes([*entry.get(24)?, *entry.get(25)?]))).filter(|n| (1..=64).contains(n))
 }
 
 /// The object type of an `esds` box: the number that says what an `mp4a` or `mp4v` track really holds.
@@ -889,7 +980,7 @@ fn matroska<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()
         match id {
             TRACKS => {
                 let mut at = data;
-                for _ in 0..64 {
+                for _ in 0..256 {
                     let Some((id, data, track_end)) = ebml_elem_at(r, at, end) else { break };
                     if id == 0xAE {
                         let _ = matroska_track(r, data, track_end, found);
@@ -907,15 +998,32 @@ fn matroska<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()
 
 fn matroska_track<R: Read + Seek>(r: &mut R, start: u64, end: u64, found: &mut Found) -> Option<()> {
     let (mut id, mut private, mut pos) = (String::new(), Vec::new(), start);
+    // (what is not written has a value all the same: English, one channel)
+    let (mut old_language, mut new_language, mut channels, mut forced) = (b"eng".to_vec(), None, 1, false);
     for _ in 0..128 {
         let Some((elem, data, elem_end)) = ebml_elem_at(r, pos, end) else { break };
         match elem {
             0x86 => id = String::from_utf8(bytes_at(r, data, elem_end)?).ok()?.trim_end_matches('\0').to_string(),
             0x63A2 => private = bytes_at(r, data, elem_end)?,
+            0x22_B59C => old_language = bytes_at(r, data, elem_end)?,
+            // the same as a modern tag ("pt-BR"), which counts before the other
+            0x22_B59D => new_language = Some(bytes_at(r, data, elem_end)?),
+            0x55AA => forced = bytes_at(r, data, elem_end)?.last() == Some(&1),
+            // the sound's own settings, one of which is the count of channels
+            0xE1 => {
+                let mut at = data;
+                while let Some((id, data, end)) = ebml_elem_at(r, at, elem_end) {
+                    if id == 0x9F {
+                        channels = u16::from(*bytes_at(r, data, end)?.last()?);
+                    }
+                    at = end;
+                }
+            }
             _ => {}
         }
         pos = elem_end;
     }
+    let language = language(new_language.as_deref().unwrap_or(&old_language));
     if id.starts_with("V_") {
         found.video(match &*id {
             "V_MS/VFW/FOURCC" => video_name(four(&private, 16)?)?,
@@ -937,7 +1045,7 @@ fn matroska_track<R: Read + Seek>(r: &mut R, start: u64, end: u64, found: &mut F
             _ => id[2..].to_string().into(),
         });
     } else if id.starts_with("A_") {
-        found.sound(match &*id {
+        let codec = match &*id {
             "A_MS/ACM" => wave_name(le16(&private, 0)?)?,
             "A_MPEG/L3" => "MP3".into(),
             "A_MPEG/L2" => "MP2".into(),
@@ -951,7 +1059,19 @@ fn matroska_track<R: Read + Seek>(r: &mut R, start: u64, end: u64, found: &mut F
             _ if id.starts_with("A_DTS") => "DTS".into(),
             // A_FLAC, A_ALAC, A_TTA1 and the like
             _ => id[2..].to_string().into(),
-        });
+        };
+        found.sounds.push(Track { codec, channels: Some(channels), language, forced: false });
+    } else if let Some(kind) = id.strip_prefix("S_") {
+        let codec = match kind {
+            "TEXT/UTF8" | "TEXT/ASCII" => "SRT".into(),
+            "HDMV/PGS" => "PGS".into(),
+            "VOBSUB" => "VobSub".into(),
+            "TEXT/WEBVTT" => "WebVTT".into(),
+            "DVBSUB" => "DVB".into(),
+            // S_TEXT/ASS, S_SSA and the like
+            _ => kind.rsplit('/').next()?.to_string().into(),
+        };
+        found.subtitles.push(Track { codec, language, forced, channels: None });
     }
     Some(())
 }
@@ -982,8 +1102,8 @@ fn avi(b: &[u8], found: &mut Found) {
                 }
             }
             b"strf" if &kind == b"auds" => {
-                if let Some(n) = le16(b, data).and_then(wave_name) {
-                    found.sound(n);
+                if let Some(codec) = le16(b, data).and_then(wave_name) {
+                    found.sounds.push(Track { codec, channels: le16(b, data + 2), ..Default::default() });
                 }
             }
             // a DV file of one stream holds picture and sound together
@@ -1016,8 +1136,8 @@ fn asf<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()> {
                 if let Some(n) = four(format, 27).and_then(video_name) {
                     found.video(n);
                 }
-            } else if kind == ASF_SOUND && let Some(n) = le16(format, 0).and_then(wave_name) {
-                found.sound(n);
+            } else if kind == ASF_SOUND && let Some(codec) = le16(format, 0).and_then(wave_name) {
+                found.sounds.push(Track { codec, channels: le16(format, 2), ..Default::default() });
             }
         }
         pos = pos.checked_add(size(&object)?.max(24))?;
@@ -1075,7 +1195,8 @@ fn real_media(b: &[u8], found: &mut Found) -> Option<()> {
             b"40" => "RealVideo 9/10".into(),
             _ => "RealVideo".into(),
         });
-    } else if find(b, b".ra\xfd").is_some() {
+    }
+    if find(b, b".ra\xfd").is_some() {
         let aac = find(b, b"raac").or(find(b, b"racp")).is_some();
         found.sound(if aac { "AAC" } else if find(b, b"cook").is_some() { "Cook" } else { "RealAudio" }.into());
     }
@@ -1147,8 +1268,8 @@ fn dv(b: &[u8]) -> Option<&'static str> {
     })
 }
 
-/// The first video stream of the program table of a transport stream (TS, and M2TS with 4 more bytes before each packet).
-fn transport_stream(b: &[u8]) -> Option<Name> {
+/// The program table of a transport stream (TS, and M2TS with 4 more bytes before each packet); `None` if it lists nothing known.
+fn transport_stream(b: &[u8], found: &mut Found) -> Option<()> {
     // (a recording can begin in the middle of a packet)
     let (first, step) = [188, 192].into_iter().flat_map(|step| (0..step).map(move |first| (first, step)))
         .find(|(first, step)| (0..4).all(|i| b.get(first + i * step) == Some(&0x47)))?;
@@ -1186,6 +1307,16 @@ fn transport_stream(b: &[u8]) -> Option<Name> {
         let Some(end) = len12(1).map(|l| l + 3).filter(|end| section.len() >= *end) else { continue };
         let mut at = 12 + len12(10)?;
         while at + 5 <= end.saturating_sub(4) {
+            let sound = match section[at] {
+                0x03 | 0x04 => "MP2",
+                0x0F | 0x11 => "AAC",
+                0x81 => "AC-3",
+                0x87 => "E-AC-3",
+                _ => "",
+            };
+            if !sound.is_empty() {
+                found.sound(sound.into());
+            }
             let name = match section[at] {
                 0x01 => "MPEG-1",
                 0x02 => "MPEG-2",
@@ -1198,11 +1329,11 @@ fn transport_stream(b: &[u8]) -> Option<Name> {
                 _ => "",
             };
             if !name.is_empty() {
-                return Some(name.into());
+                found.video(name.into());
             }
             at += 5 + len12(at + 3)?;
         }
-        return None;
+        return (found.video.is_some() || !found.sounds.is_empty()).then_some(());
     }
     None
 }
@@ -1278,14 +1409,14 @@ fn mxf(b: &[u8]) -> Option<Name> {
 mod tests {
     use std::io::Cursor;
 
-    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, format_name_of, image_name, is_image_ext, media_kind, open_exr, raw_brand, raw_photo, texture_format, tiff_name};
+    use super::{ASF_HEADER, ASF_SOUND, ASF_STREAM, ASF_VIDEO, Format, IMAGE_ENDINGS, IMAGE_MARKS, MediaKind, Track, format_of, image_name, is_image_ext, media_kind, open_exr, raw_brand, raw_photo, texture_format, tiff_name};
 
     fn name(bytes: &[u8]) -> Option<String> {
-        format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, false)
+        format_of(&mut Cursor::new(bytes), bytes.len() as u64, false).map(|f| f.name)
     }
 
     fn sound_file(bytes: &[u8]) -> Option<String> {
-        format_name_of(&mut Cursor::new(bytes), bytes.len() as u64, true)
+        format_of(&mut Cursor::new(bytes), bytes.len() as u64, true).map(|f| f.name)
     }
 
     fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -1350,6 +1481,53 @@ mod tests {
         ] {
             assert_eq!(name(&mkv(codec, private)).as_deref(), Some(want));
         }
+    }
+
+    #[test]
+    fn a_video_lists_every_sound_and_subtitle_track_it_has() {
+        let list = |bytes: &[u8]| {
+            let f = format_of(&mut Cursor::new(bytes), bytes.len() as u64, false).unwrap();
+            let say = |t: &Track| format!("{} {} {}{}", t.codec, t.channels.unwrap_or(0), t.language.as_deref().unwrap_or("-"), if t.forced { " forced" } else { "" });
+            (f.name, f.sounds.iter().map(say).collect::<Vec<_>>(), f.subtitles.iter().map(say).collect::<Vec<_>>())
+        };
+        let kind = |codec: &str| ebml(&[0x86], codec.as_bytes());
+        let language = |code: &str| ebml(&[0x22, 0xB5, 0x9C], code.as_bytes());
+        let channels = |n: u8| ebml(&[0xE1], &ebml(&[0x9F], &[n]));
+        let tracks = [
+            kind("V_MPEGH/ISO/HEVC"),
+            [kind("A_AC3"), channels(6)].concat(),
+            [kind("A_AAC"), channels(2), language("ger"), ebml(&[0x22, 0xB5, 0x9D], b"de-AT")].concat(),
+            [kind("A_OPUS"), language("und")].concat(),
+            [kind("S_TEXT/UTF8"), language("fre")].concat(),
+            [kind("S_HDMV/PGS"), language("spa"), ebml(&[0x55, 0xAA], &[1])].concat(),
+            [kind("S_TEXT/ASS"), language("\0")].concat(),
+        ]
+        .map(|t| ebml(&[0xAE], &t))
+        .concat();
+        let film = [ebml(&[0x1A, 0x45, 0xDF, 0xA3], &[0; 12]), vec![0x18, 0x53, 0x80, 0x67, 0xFF], ebml(&[0x16, 0x54, 0xAE, 0x6B], &tracks)].concat();
+        // (a track without a language is English, and without a count of channels has one: Matroska's own rule)
+        let want = (vec!["AC-3 6 eng", "AAC 2 de-AT", "Opus 1 -"], vec!["SRT 0 fre", "PGS 0 spa forced", "ASS 0 -"]);
+        let (name, sounds, subtitles) = list(&film);
+        assert_eq!((&*name, sounds, subtitles), ("HEVC", want.0.iter().map(|s| s.to_string()).collect(), want.1.iter().map(|s| s.to_string()).collect()));
+
+        // MP4: the language in the track's header, five bits a letter, and the channels in Dolby's own box or AAC's settings
+        let spoken = |track: Vec<u8>, code: &[u8; 3]| {
+            let packed = code.iter().fold(0u16, |n, c| n << 5 | u16::from(c - 0x60)).to_be_bytes();
+            iso_box(b"trak", &iso_box(b"mdia", &[iso_box(b"mdhd", &[&[0u8; 20][..], &packed, &[0; 2]].concat()), track[16..].to_vec()].concat()))
+        };
+        let aac = iso_box(b"esds", &[0, 0, 0, 0, 3, 25, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x11, 0xB0]);
+        let film = mp4(&[
+            track(b"vide", b"avc1", &[]),
+            spoken(track(b"soun", b"ac-3", &iso_box(b"dac3", &[0x10, 0x3D, 0xC0])), b"eng"),
+            spoken(track(b"soun", b"mp4a", &aac), b"und"),
+            spoken(track(b"sbtl", b"tx3g", &[]), b"jpn"),
+            track(b"text", b"text", &[]),
+        ]);
+        let (name, sounds, subtitles) = list(&film);
+        assert_eq!((&*name, sounds, subtitles), ("H.264", vec!["AC-3 6 eng".to_string(), "AAC 6 -".into()], vec!["Timed Text 0 jpn".to_string()]));
+        // the sound of a sound file is its name and not a track beside it
+        let song = mp4(&[track(b"soun", b"alac", &[])]);
+        assert_eq!(format_of(&mut Cursor::new(&song), song.len() as u64, true), Some(Format { name: "ALAC".into(), ..Default::default() }));
     }
 
     #[test]

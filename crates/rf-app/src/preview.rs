@@ -132,7 +132,7 @@ pub struct Preview {
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
     _media_task: Option<Task<()>>,
     /// The codec in the current video or sound file (Settings, "Media format in the preview"); None in it: being read, or not known.
-    format: Option<(PathBuf, Option<String>)>,
+    format: Option<(PathBuf, Option<rf_core::media_format::Format>)>,
     _format_task: Option<Task<()>>,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
@@ -518,6 +518,64 @@ fn format_wanted(s: &crate::settings::Settings, ext: &str, category: Category) -
             (Some(MediaKind::Video), _) | (None, Category::Video) => s.preview_format_video,
             _ => false,
         }
+}
+
+/// The format of a file, with its languages by name instead of by code.
+fn read_format(path: &Path) -> Option<rf_core::media_format::Format> {
+    #[allow(unused_mut)]
+    let mut format = rf_core::media_format::format(path)?;
+    #[cfg(windows)]
+    for code in format.sounds.iter_mut().chain(&mut format.subtitles).filter_map(|t| t.language.as_mut()) {
+        *code = rf_win::props::language_name(code, crate::i18n::active().code());
+    }
+    Some(format)
+}
+
+/// What stands beside "Format": the codec, and under a video's each of its sound tracks and then its subtitles, as far as Settings
+/// asks for them (discussions 8889 and 1897). A film can have dozens: the first few, and how many more there are.
+fn format_text(s: &crate::settings::Settings, format: &rf_core::media_format::Format) -> String {
+    const SOUNDS: usize = 3;
+    const SUBTITLES: usize = 6;
+    let more = |n: usize| t!("+{n} daha").replace("{n}", &n.to_string());
+    let mut lines = vec![format.name.clone()];
+    if s.preview_format_video_sound {
+        lines.extend(format.sounds.iter().take(SOUNDS).map(|track| {
+            let mut line = track.codec.to_string();
+            match track.channels {
+                None | Some(0) => {}
+                Some(1) => line += &format!(" {}", t!("mono")),
+                Some(2) => line += &format!(" {}", t!("stereo")),
+                Some(6) => line += " 5.1",
+                Some(8) => line += " 7.1",
+                Some(n) => line += &format!(" {}", t!("{n} kanal").replace("{n}", &n.to_string())),
+            }
+            if let Some(language) = &track.language {
+                line += &format!(" ({language})");
+            }
+            line
+        }));
+        if format.sounds.len() > SOUNDS {
+            lines.push(more(format.sounds.len() - SOUNDS));
+        }
+    }
+    if s.preview_format_subtitles && !format.subtitles.is_empty() {
+        let first: Vec<_> = format.subtitles.iter().take(SUBTITLES).collect();
+        // a format they all share is said once, before the languages
+        let shared = first[0].codec.clone();
+        let once = first.len() > 1 && format.subtitles.iter().all(|t| t.codec == shared) && first.iter().all(|t| t.language.is_some());
+        let mut list: Vec<String> = first.iter().map(|track| {
+            let codec = (!once && track.language.is_some()).then_some(&*track.codec);
+            let marks: Vec<&str> = codec.into_iter().chain(track.forced.then(|| t!("zorunlu"))).collect();
+            let name = track.language.as_deref().unwrap_or(&track.codec);
+            if marks.is_empty() { name.to_string() } else { format!("{name} ({})", marks.join(", ")) }
+        }).collect();
+        if format.subtitles.len() > SUBTITLES {
+            list.push(more(format.subtitles.len() - SUBTITLES));
+        }
+        let title = if once { format!("{} ({shared})", t!("Altyazılar")) } else { t!("Altyazılar").to_string() };
+        lines.push(format!("{title}: {}", list.join(", ")));
+    }
+    lines.join("\n")
 }
 
 fn category_for_ts(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>) -> Category {
@@ -2111,7 +2169,7 @@ impl Preview {
             && let Some((_, Some(format))) = self.format.as_ref().filter(|(fp, _)| fp == path)
         {
             // right under the type, which names only the container
-            rows.insert(1, (t!("Biçim"), format.clone()));
+            rows.insert(1, (t!("Biçim"), format_text(cx.global::<crate::settings::Settings>(), format)));
         }
         rows
     }
@@ -2132,7 +2190,7 @@ impl Preview {
         let Some(real) = self.real_of(path) else { return };
         let p = path.to_path_buf();
         self.format = Some((p.clone(), None));
-        let work = cx.background_spawn(async move { rf_core::media_format::format_name(&real) });
+        let work = cx.background_spawn(async move { read_format(&real) });
         self._format_task = Some(cx.spawn(async move |this, cx| {
             let Some(name) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
@@ -3663,6 +3721,41 @@ mod tests {
         s.preview_format_raw = false;
         assert_eq!(on(&s), [false, false, false, true]);
         assert!(!super::format_wanted(&s, "txt", Other));
+    }
+
+    #[test]
+    fn a_film_shows_its_first_tracks_and_how_many_more_there_are() {
+        use rf_core::media_format::{Format, Track};
+        let track = |codec: &'static str, channels, language: &str| Track {
+            codec: codec.into(),
+            channels,
+            language: (!language.is_empty()).then(|| language.to_string()),
+            forced: false,
+        };
+        let mut s = crate::settings::Settings::default();
+        let text = |s: &crate::settings::Settings, f: &Format| super::format_text(s, f);
+        let mut film = Format { name: "HEVC".into(), ..Default::default() };
+        assert_eq!(text(&s, &film), "HEVC");
+        film.sounds = vec![track("AC-3", Some(6), "English"), track("AAC", Some(2), "")];
+        film.subtitles = vec![track("SRT", None, "English"), Track { forced: true, ..track("PGS", None, "French") }, track("ASS", None, "")];
+        let (stereo, forced, subtitles) = (crate::t!("stereo"), crate::t!("zorunlu"), crate::t!("Altyazılar"));
+        let tail = format!("{subtitles}: English (SRT), French (PGS, {forced}), ASS");
+        assert_eq!(text(&s, &film), format!("HEVC\nAC-3 5.1 (English)\nAAC {stereo}\n{tail}"));
+        let one_kind = Format {
+            name: "AV1".into(),
+            subtitles: vec![track("SRT", None, "English"), Track { forced: true, ..track("SRT", None, "French") }],
+            ..Default::default()
+        };
+        assert_eq!(text(&s, &one_kind), format!("AV1\n{subtitles} (SRT): English, French ({forced})"));
+        s.preview_format_video_sound = false;
+        assert_eq!(text(&s, &film), format!("HEVC\n{tail}"));
+        s.preview_format_subtitles = false;
+        assert_eq!(text(&s, &film), "HEVC");
+        s = crate::settings::Settings::default();
+        film.sounds = vec![track("AAC", None, ""); 5];
+        film.subtitles = vec![track("SRT", None, ""); 30];
+        let more = |n: usize| crate::t!("+{n} daha").replace("{n}", &n.to_string());
+        assert_eq!(text(&s, &film), format!("HEVC\nAAC\nAAC\nAAC\n{}\n{subtitles}: SRT, SRT, SRT, SRT, SRT, SRT, {}", more(2), more(24)));
     }
 
     #[test]
