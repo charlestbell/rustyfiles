@@ -508,7 +508,7 @@ fn is_rich(e: &Entry) -> bool {
 }
 
 /// Whether Settings asks for the format of this kind of file: the switch for all of them, and the kind's own.
-fn format_wanted(s: &crate::settings::Settings, ext: &str, category: Category) -> bool {
+pub(crate) fn format_wanted(s: &crate::settings::Settings, ext: &str, category: Category) -> bool {
     use rf_core::media_format::{MediaKind, media_kind};
     s.preview_media_format
         && match (media_kind(ext), category) {
@@ -521,7 +521,7 @@ fn format_wanted(s: &crate::settings::Settings, ext: &str, category: Category) -
 }
 
 /// The format of a file, with its languages by name instead of by code.
-fn read_format(path: &Path) -> Option<rf_core::media_format::Format> {
+pub(crate) fn read_format(path: &Path) -> Option<rf_core::media_format::Format> {
     #[allow(unused_mut)]
     let mut format = rf_core::media_format::format(path)?;
     #[cfg(windows)]
@@ -533,7 +533,7 @@ fn read_format(path: &Path) -> Option<rf_core::media_format::Format> {
 
 /// What stands beside "Format": the codec, and under a video's each of its sound tracks and then its subtitles, as far as Settings
 /// asks for them (discussions 8889 and 1897). A film can have dozens: the first few, and how many more there are.
-fn format_text(s: &crate::settings::Settings, format: &rf_core::media_format::Format) -> String {
+pub(crate) fn format_text(s: &crate::settings::Settings, format: &rf_core::media_format::Format) -> String {
     const SOUNDS: usize = 3;
     const SUBTITLES: usize = 6;
     let more = |n: usize| t!("+{n} daha").replace("{n}", &n.to_string());
